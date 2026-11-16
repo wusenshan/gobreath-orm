@@ -300,4 +300,4 @@ mask "forgot to assign it". Assign time columns explicitly, and use pointer fiel
 
 ---
 
-English edition. The Chinese original is the authoritative version: [README.md](README.md).
+English edition. The Chinese original is the authoritative version: [README.zh-CN.md](../README.zh-CN.md).

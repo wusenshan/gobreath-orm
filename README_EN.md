@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Go](https://img.shields.io/badge/go-1.23%2B-00ADD8)
 
-**English** | [简体中文](README.md)
+**English** | [简体中文](README.zh-CN.md)
 
 A Go ORM built for AI-native applications: type-safe column access, predictable SQL, and vector search as a first-class citizen.
 
@@ -1533,7 +1533,7 @@ Adding a dialect means implementing the `Dialect` interface (`QuoteIdent` / `Pla
 
 ## Notes
 
-This English README tracks the current repository behaviour. The Chinese documentation is the original and authoritative version: [README.md](README.md). Changelog: [CHANGELOG.md](CHANGELOG.md) · [CHANGELOG.en.md](CHANGELOG.en.md).
+This English README tracks the current repository behaviour. The Chinese documentation is the original and authoritative version: [README.zh-CN.md](README.zh-CN.md). Changelog: [CHANGELOG.md](CHANGELOG.md) · [CHANGELOG.en.md](CHANGELOG.en.md).
 
 ---
 

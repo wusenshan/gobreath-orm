@@ -4,6 +4,13 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 English changelog. The Chinese edition is the original: [CHANGELOG.md](CHANGELOG.md).
 
+## Unreleased
+
+- **docs: README is now an English landing page; the full Chinese documentation moved to `README.zh-CN.md`** — `README.md` used to be a 1,700-line Chinese document, and that is exactly what GitHub renders on the repository front page, so international visitors hit a wall. `README.md` is now an English landing page: a one-line pitch, a comparison table against GORM / ent / sqlc / pgvector-go (including "when you should not use this"), a 60-second quickstart, collapsible feature sections, a documentation index, and known limitations. The full Chinese documentation moved verbatim to `README.zh-CN.md`; `README_EN.md` remains the full English reference, and every in-repo link that pointed at `README.md` now points at the Chinese document — no broken links.
+- **docs: five runnable Examples added (`example_test.go`)** — pkg.go.dev renders them as executable examples for `Col` / `NewQuery` / `Or` / `NearestBy` / `WithinDistance`, showing the SQL each chain produces. All of them go through `ToSQL()`, so they assert exactly (down to whitespace) without a database.
+- **ci: coverage job and Codecov config** — `go test -covermode=atomic` uploads to Codecov (currently 82.2%), with `codecov.yml` set to informational so coverage drift does not block PRs. A coverage report is one of the artifacts awesome-go requires.
+- **chore: `scripts/github_release.py`** — creates GitHub Releases in bulk from the changelog. Until now, 17 tags mapped to 0 Releases, which makes the project look like it never shipped anything.
+
 ## v0.1.16 (2026-11-12)
 
 - **feat: The `Remove` family — physically delete rows with row-level auditing (penetrating soft delete)**: physical deletes used to be `ForceDelete*` only, and that is a **blind delete**: one `DELETE` goes out and the caller receives nothing but `RowsAffected` — **there is no record of which rows were destroyed**. Compliance hard-delete, data purging, and data-repair scenarios all require "keep a record before deleting", which previously meant selecting first and deleting one by one yourself (two hand-assembled steps whose conditions could drift apart). Three first-class entry points are now provided (`remove.go`, plus `repo.go` wrappers):

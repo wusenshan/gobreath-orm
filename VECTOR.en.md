@@ -403,7 +403,7 @@ LIMIT 3;
 
 ## 8. Related links
 
-- Overview and full API: [README.md](README.md) · [README_EN.md](README_EN.md)
+- Overview and full API: [README_EN.md](README_EN.md) · [README.zh-CN.md](README.zh-CN.md)
 - Runnable examples (inspect both dialects' SQL offline): [examples/vector-search](examples/vector-search)
 - Distance metric constants: `orm.L2` / `orm.Cosine` / `orm.InnerProduct` / `orm.L1`
 - Core API: `Nearest` / `NearestBy` / `WithinDistance` / `WithinDistanceBy` / `WithVectorMetric`

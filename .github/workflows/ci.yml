@@ -35,6 +35,31 @@ jobs:
         # （拉取 Actions 日志 API 需要 admin 权限，排查时往往拿不到）。
         run: go test -v -count=1 -timeout 5m ./...
 
+  # 覆盖率单独一个 job：只跑一次（不需要矩阵），产物给 Codecov。
+  # 为什么值得跑：awesome-go 收录要求「非数据类包 ≥80%、数据类 ≥90%」，
+  # 且 PR 里要附覆盖率报告链接；没有这个 job，每次提交都要手工跑一遍再贴。
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Test with coverage
+        run: go test -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: coverage.out
+          # 公开仓库可用无 token 上传；若 Codecov 侧要求 token，在仓库 Secrets 里加
+          # CODECOV_TOKEN 即可，这里留空不会让 CI 挂（fail_ci_if_error: false）。
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
   # 真库集成测试（integration/ 是独立模块，上面的 `./...` 覆盖不到它）。
   # 只跑 linux：service 容器需要 runner 上的 Docker，windows 跑不出额外价值。
   integration:

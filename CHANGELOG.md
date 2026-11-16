@@ -4,6 +4,13 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## Unreleased
+
+- **docs: README 改成英文落地页，完整中文文档移到 `README.zh-CN.md`** —— 原来 `README.md` 是 1700 行中文长文，而 GitHub 默认渲染的就是它，对国际访客等于一堵墙。现在 `README.md` 是英文首页：一句话定位 + 与 GORM / ent / sqlc / pgvector-go 的对比表（含「什么时候不该用它」）+ 60 秒 quickstart + 可折叠特性清单 + 文档索引 + 已知限制。完整中文文档原样迁移到 `README.zh-CN.md`，`README_EN.md` 仍保留为完整英文参考，仓库内指向 `README.md` 的链接已同步改指中文文档，无断链。
+- **docs: 新增 5 个可运行 Example（`example_test.go`）** —— pkg.go.dev 会把它们渲染成可执行示例：`Col` / `NewQuery` / `Or` / `NearestBy` / `WithinDistance`，并直接展示生成的 SQL。全部走 `ToSQL()`，不需要真实数据库即可精确断言（Output 精确到空格）。
+- **ci: 增加覆盖率 job 与 Codecov 配置** —— `go test -covermode=atomic` 上传 Codecov（当前 82.2%），`codecov.yml` 设为 informational（覆盖率波动不阻塞 PR）。覆盖率报告是 awesome-go 收录要求的材料之一。
+- **chore: 新增 `scripts/github_release.py`** —— 从 CHANGELOG 批量创建 GitHub Release。此前 17 个 tag 在 GitHub 上对应 0 个 Release，外部看起来像「从没发过版」。
+
 ## v0.1.16 (2026-11-12)
 
 - **feat: `Remove` 家族 —— 带行级审计的物理删除（穿透软删）**：此前的物理删除只有 `ForceDelete*`，那是**盲删**：一条 `DELETE` 下发，调用方事后只能拿到 `RowsAffected` 一个数字，**删了哪些行完全没有记录**；合规硬删 / 清库 / 数据修复场景都要求「删之前先留档」，只能自己先 `SelectList` 再逐条删（两次手工拼装，条件与删除之间还可能不一致）。现提供三个一等入口（`remove.go` 新文件 + `repo.go` 包装）：

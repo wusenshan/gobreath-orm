@@ -403,7 +403,7 @@ LIMIT 3;
 
 ## 8. 相关链接
 
-- 速览与 API 全集：[README.md](README.md)
+- 速览与 API 全集：[README.zh-CN.md](README.zh-CN.md)
 - 可运行示例（离线看两套方言 SQL）：[examples/vector-search](examples/vector-search)
 - 距离度量常量：`orm.L2` / `orm.Cosine` / `orm.InnerProduct` / `orm.L1`
 - 核心 API：`Nearest` / `NearestBy` / `WithinDistance` / `WithinDistanceBy` / `WithVectorMetric`
