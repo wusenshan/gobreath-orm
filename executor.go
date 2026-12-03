@@ -32,6 +32,7 @@ type DB struct {
 	softDeleteField string // 约定软删除字段名；实体未用 ,logic tag 声明时按此字段名匹配（列名或 Go 字段名）
 	optimisticField string // 约定乐观锁字段名；实体未用 ,version tag 声明时按此字段名匹配（列名或 Go 字段名）
 	removeListeners []RemoveListener // Remove 家族的行级审计监听器；未显式注册则为 nil（不发事件）
+	strictTypeCheck bool // true 时 AutoMigrate 对已有列做类型漂移检测，不一致显式报错（见 Config.StrictTypeCheck）
 }
 
 // DataSource 表示一个独立数据库连接源；只有显式配置后才创建并挂载。
@@ -123,11 +124,24 @@ type Config struct {
 	// 监听器：每批物理 DELETE 下发后收到被删行快照（RemoveEvent）。仅在显式配置后生效。
 	RemoveListeners []RemoveListener
 
-	// StrictTagCheck 严格校验 struct tag 格式（默认 false）。	// 开启后，模型解析阶段会校验 db tag 是否使用标准引号格式 `db:"col,pk"`；
+	// StrictTagCheck 严格校验 struct tag 格式（默认 false）。
+	// 开启后，模型解析阶段会校验 db tag 是否使用标准引号格式 `db:"col,pk"`；
 	// 若写成无引号的 `db:col,pk`，reflect 读不到 db key 会导致 pk/autoincrement
 	// 等修饰符静默丢失（自增主键被写入 0 值且不报错），此时直接 panic 暴露问题。
 	// 默认关闭以兼容旧行为；一旦任一 Open 开启，全局进入严格模式（越严越安全）。
 	StrictTagCheck bool
+
+	// StrictTypeCheck 让 AutoMigrate 对**已存在的列**做类型漂移检测（默认 false）。
+	// 框架只补列不改列：已有列的类型被人工 ALTER 过、或建表时没走 AutoMigrate，
+	// 与模型声明不一致时框架原本毫无感知 —— 列还在，读写照样走，坑留到运行期
+	// （int64 写进 int 列截断、文本写进 timestamp 列报错等）。
+	// 开启后 AutoMigrate 每次执行前会读系统表比对「模型期望的列类型」与「数据库
+	// 实际声明的类型」，不一致直接报错并列出全部漂移列（而不是只报第一个）。
+	// 比对按语义类别归一（见 migrate.go 的 classifyColType）：TEXT 与 VARCHAR、
+	// BIGSERIAL 与 bigint 同类不算漂移；vector(N) 会比对维度。
+	// SQLite 没有原生向量类型（落 TEXT），向量维度无法检测，只做类别比对。
+	// 默认关闭：库里存在手工建的「类型不同但兼容」的列时会误报，是否严格由调用方决定。
+	StrictTypeCheck bool
 }
 
 // Open 用标准 database/sql 打开连接，并按驱动名选择方言。
@@ -241,6 +255,9 @@ func Open(args ...any) (*DB, error) {
 	}
 	if cfg.StrictTagCheck {
 		strictTagCheck.Store(true)
+	}
+	if cfg.StrictTypeCheck {
+		db.strictTypeCheck = true
 	}
 	return db, nil
 }
@@ -595,6 +612,7 @@ func (db *DB) WithHooks(hooks ...Hook) *DB {
 		softDeleteField: db.softDeleteField,
 		optimisticField: db.optimisticField,
 		removeListeners: db.removeListeners,
+		strictTypeCheck: db.strictTypeCheck,
 	}
 	return cloned
 }
@@ -614,6 +632,7 @@ func (db *DB) WithExecutor(e Executor) *DB {
 		softDeleteField: db.softDeleteField,
 		optimisticField: db.optimisticField,
 		removeListeners: db.removeListeners,
+		strictTypeCheck: db.strictTypeCheck,
 	}
 }
 
@@ -632,6 +651,7 @@ func (db *DB) WithPrefix(prefix string) *DB {
 		softDeleteField: db.softDeleteField,
 		optimisticField: db.optimisticField,
 		removeListeners: db.removeListeners,
+		strictTypeCheck: db.strictTypeCheck,
 	}
 }
 
@@ -651,6 +671,7 @@ func (db *DB) WithSoftDeleteField(name string) *DB {
 		softDeleteField: name,
 		optimisticField: db.optimisticField,
 		removeListeners: db.removeListeners,
+		strictTypeCheck: db.strictTypeCheck,
 	}
 }
 
@@ -670,6 +691,7 @@ func (db *DB) WithOptimisticField(name string) *DB {
 		softDeleteField: db.softDeleteField,
 		optimisticField: name,
 		removeListeners: db.removeListeners,
+		strictTypeCheck: db.strictTypeCheck,
 	}
 }
 
@@ -687,6 +709,7 @@ func (db *DB) WithLogger(f LogFunc) *DB {
 		softDeleteField: db.softDeleteField,
 		optimisticField: db.optimisticField,
 		removeListeners: db.removeListeners,
+		strictTypeCheck: db.strictTypeCheck,
 	}
 }
 
@@ -704,6 +727,7 @@ func (db *DB) WithLogLevel(l LogLevel) *DB {
 		softDeleteField: db.softDeleteField,
 		optimisticField: db.optimisticField,
 		removeListeners: db.removeListeners,
+		strictTypeCheck: db.strictTypeCheck,
 	}
 }
 
@@ -721,6 +745,7 @@ func (db *DB) WithSlowThreshold(d time.Duration) *DB {
 		softDeleteField: db.softDeleteField,
 		optimisticField: db.optimisticField,
 		removeListeners: db.removeListeners,
+		strictTypeCheck: db.strictTypeCheck,
 	}
 }
 

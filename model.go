@@ -30,6 +30,11 @@ type fieldInfo struct {
 	noversion bool // true 表示显式退出约定版本列的匹配（db tag 含 ",noversion"）
 	unique    bool // true 表示该列需唯一约束（db tag 含 ",unique"），仅 AutoMigrate 使用
 	index     bool // true 表示该列需二级索引（db tag 含 ",index"），仅 AutoMigrate 使用
+	// uniqueWith / indexWith 是**复合**唯一索引 / 二级索引的后续成员列（不含本列自身）。
+	// db tag 形如 `,unique:org_id+user_id` / `,index:a+b+c`，成员按 tag 列 + 列表顺序排列；
+	// 仅 AutoMigrate 使用。设置了 With 的列不再享有单列 `,unique` 的内联 UNIQUE 语义。
+	uniqueWith []string
+	indexWith  []string
 	typ       reflect.Type
 	rawTag    string // 原始 struct tag 字符串（仅用于 StrictTagCheck 模式下的格式校验）
 	// idx 是该字段相对模型根结构体的 reflect 路径。普通字段为单级（[i]），
@@ -258,6 +263,39 @@ func parseFieldInfo(f reflect.StructField, idx []int) fieldInfo {
 				}
 				continue
 			}
+			if strings.HasPrefix(p, "unique") || strings.HasPrefix(p, "index") {
+				// `,unique` / `,index` 与带参形式 `,unique:a+b` / `,index:a+b+c`：
+				// 成员列用 + 连接（tag 本身按逗号切分，不能再用逗号列成员）。
+				// 复合索引的完整列序 = 本列 + 列表中的成员，按声明顺序排列。
+				isUniq := strings.HasPrefix(p, "unique")
+				var rest string
+				if isUniq && len(p) > 6 && p[6] == ':' {
+					rest = p[7:] // "unique:xxx" → 冒号后
+				} else if !isUniq && len(p) > 5 && p[5] == ':' {
+					rest = p[6:] // "index:xxx" → 冒号后
+				} else if p != "unique" && p != "index" {
+					panic(fmt.Errorf("orm: 无法识别的 db tag 修饰符 %q（字段 %s）—— 唯一/索引修饰符只支持 "+
+						"`,unique` / `,index` / `,unique:列A+列B` / `,index:列A+列B`", p, f.Name))
+				}
+				if rest == "" {
+					if isUniq {
+						fi.unique = true
+					} else {
+						fi.index = true
+					}
+				} else {
+					members := strings.Split(rest, "+")
+					for i := range members {
+						members[i] = strings.TrimSpace(members[i])
+					}
+					if isUniq {
+						fi.uniqueWith = members
+					} else {
+						fi.indexWith = members
+					}
+				}
+				continue
+			}
 			switch p {
 			case "pk":
 				fi.pk = true
@@ -276,10 +314,6 @@ func parseFieldInfo(f reflect.StructField, idx []int) fieldInfo {
 				// 全局 Config.OptimisticField 会按名字命中同名但语义无关的字段
 				// （如 `Version string` 存的是语义化版本号），用它局部关掉。
 				fi.noversion = true
-			case "unique":
-				fi.unique = true
-			case "index":
-				fi.index = true
 			}
 		}
 	}
@@ -358,6 +392,64 @@ func validateFieldModifiers(typ reflect.Type, fields []fieldInfo) {
 			panic(modifierTypePanic(typ, f, ",autoincrement",
 				"自增列必须是整型（int / int64 / uint 等，含指针形式）：LastInsertId 返回 int64，非整型无法回填",
 				"把该字段改成整型，或去掉 ,autoincrement"))
+		}
+	}
+	validateCompositeIndexes(typ, fields)
+}
+
+// validateCompositeIndexes 校验 `,unique:a+b` / `,index:a+b` 复合索引声明：
+//   - 成员列必须是模型里的真实列（拼错的列名 AutoMigrate 会把它原样拼进 CREATE INDEX，
+//     到数据库才报 "column does not exist"，指不回调用处 —— 与 checkConflictCols 同一哲学）；
+//   - 成员不得与 tag 列自身重复（会渲染成 (a, a) 的非法索引），成员之间不得重复；
+//   - 同一字段同时声明 `,unique` 与 `,unique:...`（或 index 同理）视为歧义，直接失败：
+//     「单列唯一」与「复合唯一索引」是两种不同的约束形态，猜哪个都不该由框架来猜。
+func validateCompositeIndexes(typ reflect.Type, fields []fieldInfo) {
+	byCol := make(map[string]struct{}, len(fields))
+	for i := range fields {
+		if !fields[i].ignore {
+			byCol[fields[i].colName] = struct{}{}
+		}
+	}
+	name := typ.Name()
+	if name == "" {
+		name = typ.String()
+	}
+	for i := range fields {
+		f := fields[i]
+		for _, spec := range []struct {
+			mod     string
+			members []string
+		}{
+			{",unique:" + strings.Join(f.uniqueWith, "+"), f.uniqueWith},
+			{",index:" + strings.Join(f.indexWith, "+"), f.indexWith},
+		} {
+			if spec.members == nil {
+				continue
+			}
+			seen := map[string]struct{}{f.colName: {}}
+			for _, m := range spec.members {
+				if m == "" {
+					panic(fmt.Errorf("orm: 结构体 %s 字段 %s（列 %q）的 %s 含空成员列："+
+						"成员用 + 连接，如 `,unique:org_id+user_id`", name, f.goName, f.colName, spec.mod))
+				}
+				if m == f.colName {
+					panic(fmt.Errorf("orm: 结构体 %s 字段 %s（列 %q）的 %s 包含了本列自身 —— "+
+						"复合索引的完整列序 = 本列 + 成员列表，不需要重复写本列", name, f.goName, f.colName, spec.mod))
+				}
+				if _, dup := seen[m]; dup {
+					panic(fmt.Errorf("orm: 结构体 %s 字段 %s（列 %q）的 %s 成员 %q 重复", name, f.goName, f.colName, spec.mod, m))
+				}
+				seen[m] = struct{}{}
+				if _, ok := byCol[m]; !ok {
+					panic(fmt.Errorf("orm: 结构体 %s 字段 %s（列 %q）的 %s 成员 %q 不是模型中的列 —— "+
+						"拼错的列名会被 AutoMigrate 原样拼进 CREATE INDEX，到数据库才报错且指不回调用处", name, f.goName, f.colName, spec.mod, m))
+				}
+			}
+		}
+		if (f.unique && len(f.uniqueWith) > 0) || (f.index && len(f.indexWith) > 0) {
+			panic(fmt.Errorf("orm: 结构体 %s 字段 %s（列 %q）同时声明了单列与复合的唯一/索引修饰符 —— "+
+				"两者是不同的约束形态，请二选一：单列用 `,unique` / `,index`，复合用 `,unique:列A+列B` / `,index:列A+列B`",
+				name, f.goName, f.colName))
 		}
 	}
 }

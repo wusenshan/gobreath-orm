@@ -123,12 +123,37 @@ var mockFactories = map[string]func() driver.Rows{}
 // 会让列表扫描报 `expected 2 destination arguments in Scan, not 1`。
 // 最长键优先同时符合直觉：注册得越具体的键越应该赢。
 func mockRowsFor(query string) driver.Rows {
-	// PostgreSQL 自增主键回填走 INSERT ... RETURNING "id"，优先匹配并返回单行单列 id。
-	if strings.Contains(strings.ToUpper(query), "RETURNING") {
-		return &mockRows{cols: []string{"id"}, data: [][]driver.Value{{driver.Value(int64(1))}}}
-	}
+	// 注册工厂最优先：允许用例用更具体的键覆盖下面的内置 RETURNING 兜底
+	// （比如构造「返回行数少于 VALUES 元组数」的错位场景）。
 	if f, ok := longestMatch(query, mockFactories); ok {
 		return f()
+	}
+	// RETURNING（PG/SQLite 回填路径）：按 VALUES 元组数量返回连续 id（每次查询从 1 起）。
+	// 单行回填用例拿到 1，与历史行为一致；多行 RETURNING（BatchUpsert 回填）拿到 N 行 ——
+	// 框架会校验「返回行数 == VALUES 元组数」并按行序对齐回写。
+	// 计数要截到冲突处理子句为止：ON CONFLICT ("id") 的括号不是值元组。
+	if strings.Contains(strings.ToUpper(query), "RETURNING") {
+		n := 1
+		if i := strings.Index(query, "VALUES "); i >= 0 {
+			upper := strings.ToUpper(query)
+			seg := query[i:]
+			cut := len(seg)
+			if j := strings.Index(upper[i:], " ON CONFLICT"); j >= 0 && j < cut {
+				cut = j
+			}
+			if j := strings.Index(upper[i:], " ON DUPLICATE"); j >= 0 && j < cut {
+				cut = j
+			}
+			n = strings.Count(seg[:cut], "(")
+			if n < 1 {
+				n = 1
+			}
+		}
+		data := make([][]driver.Value, 0, n)
+		for j := 0; j < n; j++ {
+			data = append(data, []driver.Value{driver.Value(int64(j + 1))})
+		}
+		return &mockRows{cols: []string{"id"}, data: data}
 	}
 	if v, ok := longestMatch2(query, mockRegistry); ok {
 		return v

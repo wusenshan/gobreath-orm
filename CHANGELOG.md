@@ -6,6 +6,9 @@
 
 ## Unreleased
 
+- **feat: AutoMigrate 支持复合唯一/复合索引** —— 此前仅支持单列 `,unique` / `,index`，复合唯一约束只能手工建。新增带参 tag 形态：`,unique:列A+列B` / `,index:列A+列B`（完整列序 = 本列 + 成员列表，成员用 `+` 连接——tag 本身按逗号切分），生成 `CREATE (UNIQUE) INDEX`，索引名确定性生成（`idx_<表>_<列1>_<列2>…`）以复用「同名即已存在」幂等机制。成员列拼错 / 成员重复 / 同时声明单列与复合形态，都在**模型解析期直接 panic**（`validateCompositeIndexes`），不等到数据库才报 `column does not exist`。（`model.go` + `migrate.go` + 真库测试 `TestAutoMigrateCompositeUnique`）
+- **feat: `Config.StrictTypeCheck` 类型漂移检测（默认关闭）** —— AutoMigrate 只补列不改列，已有列被人工 `ALTER` 过类型、或建表没走 AutoMigrate 时与模型不一致原本毫无感知（int64 写进 int 列截断这类坑留到运行期）。开启后每次执行前比对「模型期望的列类型」（由 `columnSQL` 生成，与真正建表同一函数）与「数据库实际声明类型」（PG 走 `pg_catalog.format_type` 以还原 `vector(N)` 带参类型，MySQL 走 `information_schema.column_type`，SQLite 走 `pragma_table_info`），按语义类别归一（`TEXT` 与 `VARCHAR`、`BIGSERIAL` 与 `bigint` 同类不算漂移），`vector(N)` 额外比对维度（SQLite 落 `TEXT` 无维度，只做类别比对）。不一致显式报错并列出**全部**漂移列。认不出的类型跳过比对——误报比漏报更伤迁移主路径。默认关闭兼容旧行为。
+- **feat: `BatchUpsert` 回填自增主键（与单条 Upsert 对齐）** —— 此前批量形态不回填，主键静默保持零值。现在 PG / SQLite 走多行 `INSERT ... ON CONFLICT ... DO UPDATE ... RETURNING` 按行序回写（返回行数与 VALUES 元组数不一致时**显式报错**——缺行只可能是 DO NOTHING 跳过冲突行，错位回填比不回填更糟）；MySQL 需要回填时整批退化为逐行 `Upsert`（复用主键捕获后缀——`LAST_INSERT_ID` 无法在多行下逐行对应），主键已赋值时仍走单条多行 VALUES 语句不变。`BatchInsert` 保持不回填。
 - **docs: README 改成英文落地页，完整中文文档移到 `README.zh-CN.md`** —— 原来 `README.md` 是 1700 行中文长文，而 GitHub 默认渲染的就是它，对国际访客等于一堵墙。现在 `README.md` 是英文首页：一句话定位 + 与 GORM / ent / sqlc / pgvector-go 的对比表（含「什么时候不该用它」）+ 60 秒 quickstart + 可折叠特性清单 + 文档索引 + 已知限制。完整中文文档原样迁移到 `README.zh-CN.md`，`README_EN.md` 仍保留为完整英文参考，仓库内指向 `README.md` 的链接已同步改指中文文档，无断链。
 - **docs: 新增 5 个可运行 Example（`example_test.go`）** —— pkg.go.dev 会把它们渲染成可执行示例：`Col` / `NewQuery` / `Or` / `NearestBy` / `WithinDistance`，并直接展示生成的 SQL。全部走 `ToSQL()`，不需要真实数据库即可精确断言（Output 精确到空格）。
 - **ci: 增加覆盖率 job 与 Codecov 配置** —— `go test -covermode=atomic` 上传 Codecov（当前 82.2%），`codecov.yml` 设为 informational（覆盖率波动不阻塞 PR）。覆盖率报告是 awesome-go 收录要求的材料之一。

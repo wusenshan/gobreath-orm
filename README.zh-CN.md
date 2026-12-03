@@ -33,12 +33,12 @@
 - ⚡ **原生 SQL 出口**：`RawQuery / RawOne / RawExec` 执行任意 SQL 并自动扫描结果，支持字段别名与非表 DTO 接收（对标 MP 交给 XML 的复杂查询）。
 - ⚙️ **结构体配置**：`orm.Open(orm.Config{...})` 具名传参一次配齐驱动 / 前缀 / 日志 / 连接池，也兼容 `Open(driver, dsn)` 旧写法。
 - 🔗 **联表查询（JOIN）**：`Join / LeftJoin / RightJoin`（+ `As` 别名变体）+ 主表 `Alias()`，表名白名单校验，ON 条件原文拼接；`Select` 支持 `u.name` 带别名列。
-- 🔁 **Upsert（插入或更新）**：`Upsert / BatchUpsert`，方言分发——Postgres / SQLite 走 `ON CONFLICT ... DO UPDATE`，MySQL 走 `ON DUPLICATE KEY UPDATE`；冲突键默认主键，可覆盖；自增主键自动回填（PG/SQLite 用 `RETURNING`，MySQL 用 `LAST_INSERT_ID(id)`）。
+- 🔁 **Upsert（插入或更新）**：`Upsert / BatchUpsert`，方言分发——Postgres / SQLite 走 `ON CONFLICT ... DO UPDATE`，MySQL 走 `ON DUPLICATE KEY UPDATE`；冲突键默认主键，可覆盖；自增主键自动回填（PG/SQLite 用 `RETURNING`，MySQL 用 `LAST_INSERT_ID(id)`；批量 `BatchUpsert` 同样回填——PG/SQLite 多行 `RETURNING` 按行序回写，MySQL 需要回填时整批退化为逐行 Upsert）。
 - 🎯 **部分更新（多字段 / map）**：`Query.Set(col, val)` 链式 + `UpdateSets`，或 `UpdatePartial / UpdateByIdSets` 以 `map[string]any` 指定字段；强制带 WHERE，禁止全表更新。
 - 🔐 **乐观锁**：`db:"version,version"`（或 `Config.OptimisticField` 约定）标记版本列；`UpdateById / UpdateByIdSets` 自动 `WHERE version = ?` 并 `SET version = version + 1`，冲突时返回 `ErrOptimisticLock`。
 - 🪝 **SQL 生命周期钩子（Hook）**：`Config.Hooks` 或 `db.WithHooks(...)` 注册实现 `Hook` 接口的对象；每次 `exec` / `query` 的 before / after 阶段都会触发 `On(HookEvent)`，可零侵入地做审计、限流、链路追踪。未配置则不触发、零开销。
 - 🌐 **读写分离 / 多数据源**：`Config.ReadWrite`（或等价的 `Config.MultiSource`）声明主库 + 只读副本；框架按 SQL 前缀自动把写操作路由主库、读操作 round-robin 到副本，事务内自动回落主库；**`SELECT ... FOR UPDATE` / `FOR SHARE` 等悲观锁读也会识别并路由主库**，避免锁落在只读副本上失效。*`*readWriteRouter` 内部加锁，并发安全。
-- 🗃 **AutoMigrate（数据库迁移）**：`db.AutoMigrate(ctx, &User{}, &Order{})` 幂等建表（`CREATE TABLE IF NOT EXISTS`）+ **补齐已有表缺失的列**（`ALTER TABLE ADD COLUMN`，只增不减）+ 二级索引（PG/SQLite 用 `CREATE INDEX IF NOT EXISTS`；MySQL 不支持该子句，改由忽略「索引已存在」错误保证幂等），三方言自动生成 DDL；自动识别 `,vector(N)`（PG `vector(N)` / MySQL `VECTOR(N)` / SQLite `TEXT`）与 `,json`（PG `JSONB` / MySQL `JSON` / SQLite `TEXT`）、`,unique` / `,index`；无需引入迁移工具即可让表结构与结构体对齐。
+- 🗃 **AutoMigrate（数据库迁移）**：`db.AutoMigrate(ctx, &User{}, &Order{})` 幂等建表（`CREATE TABLE IF NOT EXISTS`）+ **补齐已有表缺失的列**（`ALTER TABLE ADD COLUMN`，只增不减）+ 二级索引（PG/SQLite 用 `CREATE INDEX IF NOT EXISTS`；MySQL 不支持该子句，改由忽略「索引已存在」错误保证幂等），三方言自动生成 DDL；自动识别 `,vector(N)`（PG `vector(N)` / MySQL `VECTOR(N)` / SQLite `TEXT`）与 `,json`（PG `JSONB` / MySQL `JSON` / SQLite `TEXT`）、单列 `,unique` / `,index` 与**复合唯一/复合索引** `,unique:列A+列B` / `,index:列A+列B`；可选 `Config.StrictTypeCheck` 对已有列做**类型漂移检测**（不一致显式报错，默认关闭）；无需引入迁移工具即可让表结构与结构体对齐。
 - 🔗 **关联预加载（Preload）**：`orm.Preload(ctx, db, &users, "Articles")` 一次性批量加载 **has_many / has_one / belongs_to** 关联，避免 N+1 查询；默认外键约定 `<类型名>_id`（如 `User` → `user_id`），可用 `orm:"has_many;fk:user_id"` / `orm:"belongs_to;fk:xxx"` 覆盖；软删除过滤对子查询同样生效。
 - ⋇ **Distinct 去重查询**：`orm.NewQuery[T]().Distinct()` 生成 `SELECT DISTINCT`，可搭配 `Select` / 条件 / 排序 / 分页照常使用。⚠️ **不能与按距离排序（`Nearest` / `NearestBy`）同时使用** —— 距离列 `dist` 每行都不同，加上它之后 `DISTINCT` 会静默失效（去重彻底不起作用）；不追加 `dist` 又会让 `SELECT DISTINCT` 的 `ORDER BY` 非法（PG 一律拒绝，MySQL 在排序列不在投影里时拒绝，SQLite 接受 —— 跨方言口径无法统一）。这个组合在 `SelectList` / `Count` / `Page` / 聚合上**一律 panic**，不给数据库留报语法错误的机会。**只做阈值过滤的 `WithinDistance` 不受影响**：它既不排序也不投影 `dist`，`SELECT DISTINCT * FROM t WHERE 距离 < ?` 完全合法（「邻域内去重后有多少条」照常可算）。
 
@@ -1375,7 +1375,7 @@ err := orm.Upsert(ctx, db, &User{Id: 1, Name: "neo", Age: 30}, nil)
 两个容易踩的点，框架都替你处理了：
 
 - **冲突键是自增主键时，该列会被写进 INSERT 列清单**（只要实体上已赋非零值）。否则 INSERT 里没有 `"id"`，`ON CONFLICT ("id")` 永远命不中，「存在则更新」会静默退化成「新增一行」。
-- **自增主键会被回填**，与 `Insert` 一致：PG / SQLite 走 `RETURNING`，MySQL 用 `LAST_INSERT_ID(id)` 技巧（`ON DUPLICATE KEY UPDATE` 走到更新分支时，裸 `LAST_INSERT_ID()` 并不指向该行）。`BatchUpsert` 不回填，与 `BatchInsert` 保持一致。
+- **自增主键会被回填**，与 `Insert` 一致：PG / SQLite 走 `RETURNING`，MySQL 用 `LAST_INSERT_ID(id)` 技巧（`ON DUPLICATE KEY UPDATE` 走到更新分支时，裸 `LAST_INSERT_ID()` 并不指向该行）。`BatchUpsert` 同样回填：PG / SQLite 走多行 `RETURNING` 按行序回写（返回行数与 VALUES 行数不一致时显式报错，绝不错位回填）；MySQL 需要回填时整批退化为逐行 Upsert（`LAST_INSERT_ID` 无法在多行下逐行对应）——语句数变多换正确性，主键已赋值时仍走单条多行 VALUES。`BatchInsert` 保持不回填。
 
 主键留零值时语义就是「插入新行、主键交给数据库」，此时不会写 `id` 列。`BatchUpsert` 因多行 `VALUES` 必须列数一致，按整批决策：整批都赋了主键才带上该列，只赋了部分会**直接报错**而不是猜。
 
@@ -1519,8 +1519,11 @@ db, _ := orm.Open(orm.Config{
 ```go
 type Product struct {
     Id        int64           `db:"id,pk,autoincrement"`
-    SKU       string          `db:"sku,unique"`              // 唯一索引
+    SKU       string          `db:"sku,unique"`              // 单列唯一索引
+    OrgID     int64           `db:"org_id,unique:user_id"`   // 复合唯一 (org_id, user_id)
+    UserID    int64           `db:"user_id"`
     Name      string          `db:"name,index"`              // 普通二级索引
+    TenantID  int64           `db:"tenant_id,index:org_id"`  // 复合索引 (tenant_id, org_id)
     Meta      map[string]any  `db:"meta,json"`               // JSON 列
     Embedding []float32       `db:"embedding,vector(1536)"` // 向量列（带维度）
 }
@@ -1535,14 +1538,24 @@ if err := db.AutoMigrate(ctx, &Product{}, &User{}, &Order{}); err != nil {
 - **向量列**：`db:"embedding,vector(1536)"` → PG 生成 `embedding vector(1536)`；MySQL 生成 `embedding VECTOR(1536)`；SQLite 无原生向量类型，退化为 `TEXT`（仍保留数据，检索请换 PG / MySQL）。
 - **JSON 列**：PG → `JSONB`，MySQL → `JSON`，SQLite → `TEXT`。
 - **主键 + 自增**：PG `BIGSERIAL PRIMARY KEY`；MySQL `BIGINT AUTO_INCREMENT PRIMARY KEY`；SQLite `INTEGER PRIMARY KEY AUTOINCREMENT`。
-- **索引**：`,unique` 生成唯一索引，`,index` 生成普通二级索引；列类型未显式声明维度时向量默认 1536。
+- **索引**：单列 `,unique` 生成唯一约束（内联 `UNIQUE`）/ `,index` 生成普通二级索引；**复合**用 `,unique:列A+列B` / `,index:列A+列B`——完整列序 = 本列 + 成员列表（成员用 `+` 连接，因为 tag 按逗号切分），生成 `CREATE (UNIQUE) INDEX`。成员列拼错、成员重复、同时声明单列与复合形态，都在**模型解析期直接 panic**（不等到数据库才报 `column does not exist`）。索引名确定性生成（`idx_<表>_<列1>_<列2>…`），幂等依赖「同名即已存在」判定。列类型未显式声明维度时向量默认 1536。
+
+**类型漂移检测（`Config.StrictTypeCheck`，默认关闭）**：
+
+框架只补列不改列——已有列被人工 `ALTER` 过类型、或建表没走 AutoMigrate，与模型声明不一致时框架原本毫无感知（列还在，读写照样走，坑留到运行期：int64 写进 int 列截断等）。开启后 AutoMigrate 每次执行前比对「模型期望的列类型」与「数据库实际声明类型」，不一致**显式报错并列出全部漂移列**：
+
+```go
+db, _ := orm.Open(orm.Config{Driver: "postgres", DSN: dsn, StrictTypeCheck: true})
+```
+
+比对按语义类别归一（`TEXT` 与 `VARCHAR`、`BIGSERIAL` 与 `bigint` 同类不算漂移），`vector(N)` 额外比对维度（PG 用 `format_type` 还原带参类型；SQLite 落 `TEXT` 无维度可查，只做类别比对）。认不出的类型跳过比对——误报比漏报更伤迁移主路径。默认关闭：库里存在手工建的「类型不同但兼容」的列时会不会误报，由调用方决定。
 
 **补列时的两条硬边界（都会返回错误，不会静默放过）**：
 
 - **主键 / 自增列缺失 → 报错**：在已有表上补主键要给存量行凭空造唯一值，SQLite 的 `ADD COLUMN` 更是明确不接受 `PRIMARY KEY` / `AUTOINCREMENT`。请手工迁移或重建表。
 - **`,unique` 列补齐时建的是 `CREATE UNIQUE INDEX` 而不是内联 `UNIQUE` 约束**：SQLite 的 `ADD COLUMN` 同样不接受 `UNIQUE` 修饰。唯一性保证等价，但报错文案与 `ON CONFLICT` 的目标名与内联约束不同。
 
-> 当前 AutoMigrate **不会删除结构体里已移除的列**、**也不会修改已有列的类型 / 长度**（保守策略，避免误删数据）；需要改列类型 / 删列请走原生 SQL（`RawExec`）或专业迁移工具。
+> 当前 AutoMigrate **不会删除结构体里已移除的列**、**也不会修改已有列的类型 / 长度**（保守策略，避免误删数据）；需要改列类型 / 删列请走原生 SQL（`RawExec`）或专业迁移工具。开启 `Config.StrictTypeCheck` 后至少会把类型漂移**显式报出来**（见上文「类型漂移检测」），报错不会自动 ALTER。
 >
 > 另注：读取表结构的元数据查询**走主库**（读写分离下不会发到副本）——副本的 DDL 可能滞后于主库，在副本上看列会得出与真实结构相反的结论。自实现方言若不声明 `DialectKinder`、也不是内置三方言，框架无从知道它的系统表长什么样，会退化为「仅建表」。
 

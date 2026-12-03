@@ -609,6 +609,10 @@ func upsertBatchConflictCols(meta *modelMeta, ents reflect.Value, cols, conflict
 
 // BatchUpsert 批量 upsert 切片实体，复用 Upsert 的冲突键与方言策略（多行 VALUES）。
 // 与 BatchInsert 一样按方言参数上限自动分批，跨批不保证原子性（需要原子性请自己开事务）。
+//
+// 自增主键回填与单条 Upsert 对齐：PG / SQLite 走多行 RETURNING 按行序回写；
+// MySQL 需要回填时整批退化为逐行 Upsert（LAST_INSERT_ID 技巧无法在多行下逐行对应）。
+// 主键已赋值（或非自增模型）时不改变语句形态，仍走多行 VALUES。
 func BatchUpsert[T any](ctx context.Context, db *DB, entities []T, conflictCols []string, opts ...WriteOption) error {
 	n := len(entities)
 	if n == 0 {
@@ -679,11 +683,20 @@ func BatchUpsert[T any](ctx context.Context, db *DB, entities []T, conflictCols 
 			strings.Join(valueRows, ", "), db.dialect.UpsertSuffix(cc, updateCols))
 		return sqlStr, args, nil
 	}
-	// 批量不回填自增主键：多行 RETURNING 的返回顺序与行序、以及 MySQL 的
-	// LAST_INSERT_ID + auto_increment_increment 都依赖较多前提，与 BatchInsert 保持一致。
+	// 主键回填（与单条 Upsert 对齐，v0.1.16 起批量不再静默丢主键）：
+	//   - PG / SQLite：多行 INSERT ... ON CONFLICT ... DO UPDATE ... RETURNING 逐行返回
+	//     每个输入行落库后的主键，按行序对齐回写（DO UPDATE 命中时返回的是被更新的那一行，
+	//     与单条路径同一可靠性来源）。返回行数与 VALUES 行数不一致时显式报错 ——
+	//     唯一能造成缺行的是 DO NOTHING 形态（无可更新列时跳过冲突行），
+	//     与其把主键对错行，不如把问题摆到台面上。
+	//   - MySQL：多行 VALUES 拿不回整批主键（LAST_INSERT_ID 只指向最后一行，
+	//     "id=LAST_INSERT_ID(id)" 技巧在多行下无法逐行对应），需要回填时整批退化为
+	//     逐行 Upsert（走已有的主键捕获后缀）。语句数变多换正确性：之前的行为是
+	//     主键静默保持零值，比慢更危险。不需要回填（主键已赋值 / 非自增）仍走多行 VALUES。
 	//
-	// 与 BatchInsert 同口径按参数上限分批（见 batchRowsPerStmt）。
+	// 与 BatchInsert 同口径按参数上限分批（见 batchRowsPerStmt），跨批不保证原子性。
 	per := batchRowsPerStmt(db.dialect, len(cols))
+	ents := reflect.ValueOf(entities)
 	for start := 0; start < n; start += per {
 		end := start + per
 		if end > n {
@@ -693,8 +706,83 @@ func BatchUpsert[T any](ctx context.Context, db *DB, entities []T, conflictCols 
 		if err != nil {
 			return err
 		}
+		needPK := batchNeedPKBackfill(meta, ents, start, end)
+		if needPK {
+			if d, ok := db.dialect.(upsertReturningDialect); ok {
+				if err := batchUpsertBackfillReturning(ctx, db, d, meta, sqlStr, args, entities[start:end]); err != nil {
+					return err
+				}
+				continue
+			}
+			if _, ok := db.dialect.(upsertPKCapturingDialect); ok {
+				for i := start; i < end; i++ {
+					if err := Upsert[T](ctx, db, &entities[i], cc, opts...); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+		}
 		if _, err := db.execContext(ctx, sqlStr, args...); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// batchNeedPKBackfill 判断 [start,end) 区间是否需要回填自增主键：
+// 模型有自增主键、且区间内**任一**行的主键仍是零值（数据库要发号）时为 true。
+func batchNeedPKBackfill(meta *modelMeta, ents reflect.Value, start, end int) bool {
+	if meta.pk == nil || !meta.pk.autoInc {
+		return false
+	}
+	for i := start; i < end; i++ {
+		if fv := fieldByCol(ents.Index(i), meta, meta.pk.colName); fv.IsValid() && fv.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+// batchUpsertBackfillReturning 走 RETURNING 路径执行批量 upsert 并逐行回填主键。
+//
+// 返回行数与输入行数一一对应是这里的核心契约：PG 与 SQLite 的
+// INSERT ... ON CONFLICT ... DO UPDATE ... RETURNING 按输入行序逐行返回落库后的行
+// （SQLite 明文保证处理序；PG 的实现同样按 VALUES 序，且 DO UPDATE 保证每个输入行
+// 恰好产出一行）。行数对不上（理论上只可能是 DO NOTHING 跳过了冲突行）直接报错 ——
+// 错位回填比不回填更糟，宁可显式失败。
+// 只回写主键仍为零值的行：已赋值行的主键是调用方指定的，RETURNING 返回值必然等于它。
+func batchUpsertBackfillReturning[T any](ctx context.Context, db *DB, d upsertReturningDialect, meta *modelMeta, sqlStr string, args []any, ents []T) error {
+	rows, err := db.queryContext(ctx, sqlStr+d.UpsertReturning(meta.pk.colName), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	ids := make([]int64, 0, len(ents))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(ids) != len(ents) {
+		return fmt.Errorf("orm: BatchUpsert 主键回填：%s 的 RETURNING 返回 %d 行，期望 %d 行 —— "+
+			"多行 ON CONFLICT ... DO UPDATE ... RETURNING 必须逐行返回；缺行通常意味着 "+
+			"DO NOTHING 形态跳过了冲突行（无可更新列的 upsert），主键无法与输入行对齐，"+
+			"请给 upsert 提供需要更新的列或改用逐行 Upsert",
+			meta.finalTable(db.prefix), len(ids), len(ents))
+	}
+	for i, id := range ids {
+		ev := reflect.ValueOf(&ents[i]).Elem()
+		fv := fieldByCol(ev, meta, meta.pk.colName)
+		if fv.IsValid() && fv.IsZero() {
+			if err := setFieldValue(fv, id); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

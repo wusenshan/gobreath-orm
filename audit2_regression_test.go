@@ -391,6 +391,13 @@ func TestBatchUpsertSplitsWhenExceedingParamLimit(t *testing.T) {
 	// 同上：行数写成常数，避免被测函数的返回值一变就把用例拖成 OOM。
 	const total = 20000
 	ents := make([]User, total)
+	// 主键全部赋值：本用例只验「按参数上限分批」的 SQL 形状（exec 路径）。
+	// 主键留零值会走 BatchUpsert 的 RETURNING 回填路径（v0.1.16 起），
+	// 语句从 Exec 变成 Query，recExec 记不到 —— 分批形状另由
+	// TestBatchUpsertBackfillSplitsWithReturning 用 mock driver 验证。
+	for i := range ents {
+		ents[i].Id = int64(i + 1)
+	}
 	exec := &recExec{}
 	db := NewDB(exec, SQLite)
 	if err := BatchUpsert(ctx, db, ents, nil); err != nil {
