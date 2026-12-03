@@ -31,3 +31,6 @@ coverage.out
 
 # WorkBuddy workspace metadata
 .workbuddy/
+
+# IDE metadata
+.openidea/
