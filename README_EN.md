@@ -64,7 +64,7 @@ Its guiding principle is **fail loudly instead of guessing**: invalid column nam
 - ⚡ **Raw SQL escape hatch**: `RawQuery / RawOne / RawExec` run arbitrary SQL and scan results automatically; column aliases and non-table DTOs are supported (the equivalent of handing complex SQL to XML in MyBatis-Plus).
 - ⚙️ **Struct-based config**: `orm.Open(orm.Config{...})` configures driver / prefix / logger / pool in one named-argument struct; the older `Open(driver, dsn)` form still works.
 - 🔗 **Joins**: `Join / LeftJoin / RightJoin` (plus `As` alias variants) with a main-table `Alias()`; table names are whitelisted and the `ON` clause is passed through verbatim; `Select` accepts aliased columns like `u.name`.
-- 🔁 **Upsert**: `Upsert / BatchUpsert` dispatched by dialect — `ON CONFLICT ... DO UPDATE` on PostgreSQL / SQLite, `ON DUPLICATE KEY UPDATE` on MySQL. Conflict key defaults to the primary key and can be overridden; auto-increment keys are written back (via `RETURNING` on PG/SQLite, `LAST_INSERT_ID(id)` on MySQL; `BatchUpsert` backfills too — multi-row `RETURNING` aligned by row order on PG/SQLite, per-row `Upsert` fallback on MySQL when a backfill is needed).
+- 🔁 **Upsert**: `Upsert / BatchUpsert` dispatched by dialect — `ON CONFLICT ... DO UPDATE` on PostgreSQL / SQLite, `ON DUPLICATE KEY UPDATE` on MySQL. Conflict key defaults to the primary key (all key columns for composite keys) and can be overridden with `conflictCols []string`; auto-increment keys are written back (via `RETURNING` on PG/SQLite, `LAST_INSERT_ID(id)` on MySQL; `BatchUpsert` backfills too — multi-row `RETURNING` aligned by row order on PG/SQLite, per-row `Upsert` fallback on MySQL when a backfill is needed).
 - 🎯 **Partial updates (multi-column / map)**: `Query.Set(col, val)` + `UpdateSets`, or `UpdatePartial / UpdateByIdSets` with `map[string]any`. A `WHERE` clause is mandatory — unbounded updates are rejected.
 - 🔐 **Optimistic locking**: mark a version column with `db:"version,version"` (or `Config.OptimisticField`); `UpdateById / UpdateByIdSets` add `WHERE version = ?` and `SET version = version + 1`, returning `ErrOptimisticLock` on conflict.
 - 🪝 **SQL lifecycle hooks**: register a `Hook` implementation via `Config.Hooks` or `db.WithHooks(...)`; `On(HookEvent)` fires before and after every `exec` / `query`, giving you auditing, rate limiting, and tracing without touching call sites. Zero cost when unregistered.
@@ -73,6 +73,8 @@ Its guiding principle is **fail loudly instead of guessing**: invalid column nam
 - 🔗 **Preload**: `orm.Preload(ctx, db, &users, "Articles")` batch-loads **has_many / has_one / belongs_to** associations, avoiding N+1 queries. The default foreign-key convention is `<type>_id` (`User` → `user_id`), overridable with `orm:"has_many;fk:user_id"` / `orm:"belongs_to;fk:xxx"`. Soft-delete filtering also applies to the child query.
 - ⋇ **Distinct**: `orm.NewQuery[T]().Distinct()` emits `SELECT DISTINCT` and composes with `Select` / conditions / ordering / paging. ⚠️ **It cannot be combined with distance ordering (`Nearest` / `NearestBy`)**: the distance column differs per row, so including it makes `DISTINCT` a no-op, while excluding it makes `ORDER BY` illegal under `SELECT DISTINCT` (PG always rejects, MySQL rejects when the sort column is not projected, SQLite accepts — no cross-dialect consistency). That combination **panics** in `SelectList` / `Count` / `Page` / aggregates rather than letting the database report a syntax error. **A pure threshold filter via `WithinDistance` is unaffected**: it neither sorts nor projects `dist`, so `SELECT DISTINCT * FROM t WHERE distance < ?` is perfectly legal (and "how many distinct rows are in this neighbourhood" remains answerable).
 - 🗑 **Audited hard delete (`Remove`)**: `Remove / RemoveQuery / RemoveSQL` capture a row-level snapshot before physically deleting, then hand it to a `RemoveListener` — so you know exactly which rows were destroyed, and deleted (soft-deleted) rows are included.
+- 🔑 **Composite primary keys**: declare `,pk` on multiple columns; DDL emits a table-level `PRIMARY KEY (a, b)` and key predicates are generated in declaration order for all three dialects; `SelectById / DeleteById / ForceDeleteById` take one variadic value per key column, with tuple batch entry points `SelectByKeys / DeleteByKeys / ForceDeleteByKeys / UpdateByKeySets / UpdateByKeysSets`; `Upsert` defaults its conflict key to all primary-key columns; a composite key cannot contain `,autoincrement`.
+- 🧭 **Migration planning + versioned migrations**: `PlanMigrate` compares database vs model read-only and returns `[]SchemaOp` with the SQL it will run (column type changes / renames / drops / adds / indexes); `ApplyMigrate` executes them in order behind a destructive gate (`AllowDestructive`), on PG / MySQL / SQLite (table rebuild for SQLite); `Migrate` runs versioned `Up` statements and `UpFunc` (one transaction per version, applied versions skipped, history table `orm_schema_migrations`), with `AppliedMigrations` to inspect history.
 
 ---
 
@@ -296,6 +298,8 @@ err = db.Transaction(ctx, func(tx *orm.DB) error {
 > The number of IDs is bounded by each dialect's placeholder limit (PG / MySQL 65535, SQLite 32766); the framework does not chunk automatically. Batch updates do not support optimistic-lock version columns (versions differ per row and cannot be expressed as a single `WHERE version = ?`); a `sets` map containing the version column is rejected.
 >
 > `UpdateByIds` (taking `[]T`) differs from the three APIs above in ways that matter: it **issues one SQL per row** (each row has different `SET` values; merging would require `CASE WHEN`), so do not compare its throughput with `BatchInsert`; it **does not open an implicit transaction**, so a mid-way failure leaves earlier rows updated; a **zero primary key is a hard error** (batch update never inserts, and a zero key usually means the entity was assembled incorrectly); an empty slice is a no-op returning nil. In exchange it fully supports optimistic locking — per-row comparison, per-row version increment, aborting with `ErrOptimisticLock` on the first conflict.
+>
+> **Composite-key models**: pass one variadic value per key column to `SelectById / DeleteById / ForceDeleteById` (e.g. `SelectById[Member](ctx, db, 1, 10)`); batch operations use the tuple entry points `SelectByKeys / DeleteByKeys / ForceDeleteByKeys` and `UpdateByKeySets / UpdateByKeysSets` (each tuple lists key values in declaration order); single-value key APIs (`SelectByIds / DeleteByIds / UpdateByIdsSets`, etc.) fail explicitly on composite-key models and name the alternative.
 
 ### SelectList
 
@@ -1197,7 +1201,7 @@ list, err := orm.SelectList(ctx, db, orm.NewQuery[User]().
 
 ### Upsert
 
-`Upsert / BatchUpsert` cover all three dialects with one API. The conflict key **defaults to the primary key** and can be overridden via the variadic `conflictCols ...string` (which requires a matching unique index). Updated columns = all writable columns minus the conflict keys; when there is nothing to update it degrades to `DO NOTHING` (PG/SQLite) or an equivalent no-op (MySQL).
+`Upsert / BatchUpsert` cover all three dialects with one API. The conflict key **defaults to all primary-key columns** (the single column for a single-column key; every `,pk` column in declaration order for a composite key) and can be overridden via the 4th parameter `conflictCols []string` (which requires a matching unique index). Updated columns = all writable columns minus the conflict keys; when there is nothing to update it degrades to `DO NOTHING` (PG/SQLite) or an equivalent no-op (MySQL).
 
 ```go
 // PG:    INSERT ... ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name", ...
@@ -1357,7 +1361,7 @@ if err := db.AutoMigrate(ctx, &Product{}, &User{}, &Order{}); err != nil {
 
 - **Vector columns**: `db:"embedding,vector(1536)"` → PG generates `embedding vector(1536)`; MySQL generates `embedding VECTOR(1536)`; SQLite has no native vector type and degrades to `TEXT` (data still stored; use PG / MySQL for retrieval).
 - **JSON columns**: PG → `JSONB`, MySQL → `JSON`, SQLite → `TEXT`.
-- **Primary key + auto-increment**: PG `BIGSERIAL PRIMARY KEY`; MySQL `BIGINT AUTO_INCREMENT PRIMARY KEY`; SQLite `INTEGER PRIMARY KEY AUTOINCREMENT`.
+- **Primary key + auto-increment**: PG `BIGSERIAL PRIMARY KEY`; MySQL `BIGINT AUTO_INCREMENT PRIMARY KEY`; SQLite `INTEGER PRIMARY KEY AUTOINCREMENT`. Composite primary keys (two or more `,pk` columns) generate a table-level `PRIMARY KEY (a, b)` and cannot include `,autoincrement` (a parse-time panic).
 - **Indexes**: single-column `,unique` (inline `UNIQUE`) and `,index` (regular secondary index); **composite** forms use `,unique:colA+colB` / `,index:colA+colB` — the full column order is "this column + listed members" (members joined by `+`, because the tag itself splits on commas), generating `CREATE (UNIQUE) INDEX`. Misspelled members, duplicate members, or mixing the single-column and composite forms all **panic at model-parse time** (instead of failing at the database with `column does not exist`). Index names are generated deterministically (`idx_<table>_<col1>_<col2>…`); idempotency relies on "same name = already exists". When the column type declares no dimension, vectors default to 1536.
 
 **Column type drift detection (`Config.StrictTypeCheck`, off by default)**:
@@ -1375,9 +1379,64 @@ Comparison runs on normalized semantic classes (`TEXT` vs `VARCHAR`, `BIGSERIAL`
 - **Missing primary key / auto-increment column → error**: adding a primary key to an existing table would require inventing unique values for existing rows, and SQLite's `ADD COLUMN` explicitly rejects `PRIMARY KEY` / `AUTOINCREMENT`. Migrate by hand or rebuild the table.
 - **A `,unique` column added later becomes `CREATE UNIQUE INDEX`, not an inline `UNIQUE` constraint**: SQLite's `ADD COLUMN` likewise rejects the `UNIQUE` modifier. The uniqueness guarantee is equivalent, but the error wording and the `ON CONFLICT` target name differ from an inline constraint.
 
-> AutoMigrate currently **does not drop columns removed from the struct**, and **does not change existing column types / lengths** (a conservative policy that avoids data loss); for type changes or drops, use raw SQL (`RawExec`) or a dedicated migration tool. With `Config.StrictTypeCheck` enabled, type drift is at least **reported explicitly** (see "Column type drift detection" above); the error never auto-`ALTER`s.
+> AutoMigrate currently **does not drop columns removed from the struct**, and **does not change existing column types / lengths** (a conservative policy that avoids data loss). For type changes / renames / column drops use `PlanMigrate / ApplyMigrate` below (a reviewable plan with per-op SQL and a destructive gate); for stateful evolution such as data backfills use the versioned `Migrate`. With `Config.StrictTypeCheck` enabled, type drift is at least **reported explicitly** (see "Column type drift detection" above); the error never auto-`ALTER`s.
 >
 > Also: metadata queries that read the schema **go to the primary** (never a replica under read/write splitting) — a replica's DDL may lag the primary, so inspecting columns there yields conclusions opposite to the real schema. A custom dialect that neither declares `DialectKinder` nor is one of the three built-ins leaves the framework no way to know its system tables, so it degrades to "create tables only".
+
+### Migration planning (PlanMigrate / ApplyMigrate): type changes / renames / drops
+
+`AutoMigrate` is deliberately add-only. When model evolution needs **column type changes, column renames, or column drops**, inspect the diff with `PlanMigrate` (read-only, returns the SQL it will run), then execute it in order with `ApplyMigrate` (one transaction):
+
+```go
+opts := orm.MigrateOptions{
+    // Renames cannot be inferred from the model and must be declared; undeclared, the old column is
+    // dropped as obsolete and the new one added — losing the data.
+    Renames: []orm.ColumnRename{{Table: "users", From: "name", To: "full_name"}},
+}
+ops, err := orm.PlanMigrate(ctx, db, opts, &User{}) // read-only: schema introspection queries only, returns []orm.SchemaOp
+if err != nil {
+    panic(err)
+}
+for _, op := range ops {
+    fmt.Println(op.Kind, op.Table, op.Column, op.Destructive, op.SQL)
+}
+
+// If the plan contains destructive ops (column drop, SQLite table rebuild), ApplyMigrate refuses to
+// execute any DDL unless AllowDestructive is set.
+ops, err = orm.ApplyMigrate(ctx, db, orm.MigrateOptions{
+    Renames:          opts.Renames,
+    AllowDestructive: true, // flip on once you accept data loss
+}, &User{})
+```
+
+- **Fixed op order**: create table → rename → drop → add → alter type → create index; `SchemaOp{Kind, Table, Column, From, To, Detail, SQL, Destructive}` with `Kind` in `create_table / rename_column / drop_column / add_column / alter_column_type / rebuild_table / create_index`.
+- **Destructive gate**: if any op is marked `Destructive` (`drop_column`, SQLite `rebuild_table`), `ApplyMigrate` executes **no DDL at all** by default and returns the plan plus an error listing the dangerous ops.
+- **Idempotent renames**: `ColumnRename.Table` is the physical table name including prefix (case-insensitive); skipped when the table does not exist or when the target column already exists (the rename was applied), so the same opts can be reused on every start.
+- **Dialect differences**: PG `ALTER TABLE ... RENAME COLUMN` / `ALTER COLUMN ... TYPE ... USING col::T`; MySQL `RENAME COLUMN` / `MODIFY COLUMN` (preserving nullability, default, auto-increment, collation and `ON UPDATE`); SQLite has no `ALTER COLUMN`, so drops and type changes collapse into one `rebuild_table` (create temp table → copy rows → drop old → rename → recreate model-declared indexes; new columns take their default or NULL).
+- **Boundaries**: indexes are add-only (same policy as AutoMigrate); old index names do not follow a renamed column; PG / SQLite roll back as a whole on failure, while MySQL DDL commits implicitly (inspect manually after a failure); a custom dialect without `DialectKinder` returns an error wrapping `ErrNotSupported`.
+
+### Versioned migrations (Migrate / AppliedMigrations)
+
+For **stateful evolution** that cannot be derived from the model — data backfills, constraint tweaks — use versioned migration scripts:
+
+```go
+migrations := []orm.Migration{
+    {Version: "20261222_01_add_email", Name: "add email column", Up: []string{
+        "ALTER TABLE \"users\" ADD COLUMN \"email\" TEXT",
+    }},
+    {Version: "20261222_02_backfill_email", Name: "backfill email", UpFunc: func(ctx context.Context, tx *orm.DB) error {
+        _, err := orm.RawExec(ctx, tx, "UPDATE users SET email = ? WHERE email IS NULL", "noreply@example.com")
+        return err
+    }},
+}
+err := orm.Migrate(ctx, db, migrations...)
+applied, err := orm.AppliedMigrations(ctx, db) // []orm.AppliedMigration{Version, Name, AppliedAt}, ordered by Version
+```
+
+- Runs in argument order (not sorted by Version — order them yourself); applied versions are skipped automatically — idempotency comes from the history table `orm_schema_migrations` (`orm.MigrationTable`), not from DDL `IF NOT EXISTS`.
+- Each migration runs in its **own transaction**: `Up` statements → `UpFunc` → history row (`applied_at` stored as RFC3339Nano text); any failure rolls back, writes no history, and stops further versions — rerun resumes from the failed one.
+- Validation: non-empty unique Version and at least one of `Up` / `UpFunc`, otherwise `ErrInvalidArgument` with no DB access; an empty migration list is a nil no-op.
+- **Caveats**: MySQL DDL commits implicitly (cannot roll back), so a failed migration containing DDL may leave partial changes on MySQL; concurrent runs are not locked — use a distributed lock or a single runner for multiple instances.
 
 ## Schema introspection (TableExists / ColumnExists / DescribeTable)
 
@@ -1540,7 +1599,7 @@ Adding a dialect means implementing the `Dialect` interface (`QuoteIdent` / `Pla
 - Entity-level hooks (`BeforeCreate / AfterUpdate`, …) — the current `Hook` is SQL-lifecycle level; the two are different concerns and both can coexist
 - ✅ Grouped mapping of aggregate results — shipped in v0.1.13 via `SelectSum` / `SelectCount` aggregate projections + `Aggregate[DTO]` (`SelectCol` added type-safe column selection; `Select(cols ...string)` is retained for compatibility)
 - ✅ Relation preload / association mapping — shipped in v0.1.7 as `Preload` / `PreloadOne`
-- ✅ Database migration — shipped in v0.1.7 as `AutoMigrate` (table creation + secondary indexes; no column drops or type changes yet)
+- ✅ Database migration — shipped in v0.1.7 as `AutoMigrate` (table creation + missing columns + secondary indexes); type changes / renames / drops are handled by `PlanMigrate / ApplyMigrate`, and stateful evolution by versioned `Migrate`
 
 ---
 

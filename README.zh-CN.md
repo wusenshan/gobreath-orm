@@ -40,6 +40,8 @@
 - 🌐 **读写分离 / 多数据源**：`Config.ReadWrite`（或等价的 `Config.MultiSource`）声明主库 + 只读副本；框架按 SQL 前缀自动把写操作路由主库、读操作 round-robin 到副本，事务内自动回落主库；**`SELECT ... FOR UPDATE` / `FOR SHARE` 等悲观锁读也会识别并路由主库**，避免锁落在只读副本上失效。*`*readWriteRouter` 内部加锁，并发安全。
 - 🗃 **AutoMigrate（数据库迁移）**：`db.AutoMigrate(ctx, &User{}, &Order{})` 幂等建表（`CREATE TABLE IF NOT EXISTS`）+ **补齐已有表缺失的列**（`ALTER TABLE ADD COLUMN`，只增不减）+ 二级索引（PG/SQLite 用 `CREATE INDEX IF NOT EXISTS`；MySQL 不支持该子句，改由忽略「索引已存在」错误保证幂等），三方言自动生成 DDL；自动识别 `,vector(N)`（PG `vector(N)` / MySQL `VECTOR(N)` / SQLite `TEXT`）与 `,json`（PG `JSONB` / MySQL `JSON` / SQLite `TEXT`）、单列 `,unique` / `,index` 与**复合唯一/复合索引** `,unique:列A+列B` / `,index:列A+列B`；可选 `Config.StrictTypeCheck` 对已有列做**类型漂移检测**（不一致显式报错，默认关闭）；无需引入迁移工具即可让表结构与结构体对齐。
 - 🔗 **关联预加载（Preload）**：`orm.Preload(ctx, db, &users, "Articles")` 一次性批量加载 **has_many / has_one / belongs_to** 关联，避免 N+1 查询；默认外键约定 `<类型名>_id`（如 `User` → `user_id`），可用 `orm:"has_many;fk:user_id"` / `orm:"belongs_to;fk:xxx"` 覆盖；软删除过滤对子查询同样生效。
+- 🔑 **复合主键**：多列 `,pk` 声明复合主键（DDL 生成表级 `PRIMARY KEY (a, b)`），按主键条件按声明顺序生成、三方言通用；`SelectById / DeleteById / ForceDeleteById` 变参传齐、`SelectByKeys / DeleteByKeys / ForceDeleteByKeys / UpdateByKeySets / UpdateByKeysSets` 元组批量；`Upsert` 默认冲突键即全部主键列；复合主键不能含 `,autoincrement`。
+- 🧭 **迁移计划 + 版本化迁移**：`PlanMigrate` 只读对比库与模型、返回带 SQL 的 `[]SchemaOp`（改列类型 / 重命名 / 删列 / 补列 / 补索引）；`ApplyMigrate` 在破坏性门禁（`AllowDestructive`）保护下按序执行，支持 PG / MySQL / SQLite（SQLite 重建表）；`Migrate` 按版本执行 `Up` 语句与 `UpFunc`（每版本独立事务、已应用自动跳过、历史表 `orm_schema_migrations`），`AppliedMigrations` 查看历史。
 - ⋇ **Distinct 去重查询**：`orm.NewQuery[T]().Distinct()` 生成 `SELECT DISTINCT`，可搭配 `Select` / 条件 / 排序 / 分页照常使用。⚠️ **不能与按距离排序（`Nearest` / `NearestBy`）同时使用** —— 距离列 `dist` 每行都不同，加上它之后 `DISTINCT` 会静默失效（去重彻底不起作用）；不追加 `dist` 又会让 `SELECT DISTINCT` 的 `ORDER BY` 非法（PG 一律拒绝，MySQL 在排序列不在投影里时拒绝，SQLite 接受 —— 跨方言口径无法统一）。这个组合在 `SelectList` / `Count` / `Page` / 聚合上**一律 panic**，不给数据库留报语法错误的机会。**只做阈值过滤的 `WithinDistance` 不受影响**：它既不排序也不投影 `dist`，`SELECT DISTINCT * FROM t WHERE 距离 < ?` 完全合法（「邻域内去重后有多少条」照常可算）。
 
 ---
@@ -134,7 +136,7 @@ func (User) TableName() string { return "users" }
 
 | 写法 | 含义 |
 |---|---|
-| `db:"id,pk"` | 该列为主键（**仅支持单列主键**，见下方说明） |
+| `db:"id,pk"` | 该列为主键；多个列声明 `,pk` 即**复合主键**（见下方说明） |
 | `db:"id,pk,autoincrement"` | 主键且自增，插入后自动回填（**字段须为整型**） |
 | `db:"profile,json"` | 以 JSON 文本读写该列 |
 | `db:"embedding,vector(1536)"` | 向量列，序列化为 `[1,2,3]` 文本（**字段须为 string 或数值切片/数组**） |
@@ -157,18 +159,15 @@ func (User) TableName() string { return "users" }
 > | `,vector` | `int` | AutoMigrate 照样建出 `vector(3)` 列，Insert 把 int 原样写进去（SQLite 静默、PG 到写入时才报类型错） |
 > | `,autoincrement` | `string` | `LastInsertId` 返回 int64 无法回填，**静默留零值**：Insert 返回 nil，而后续 `UpdateById` / `DeleteById` 拿着零值主键去操作 |
 >
-> 现在统一提前到启动期失败（与复合主键的硬失败同一口径），错误信息点名结构体、字段、列名与该怎么改。
+> 现在统一提前到启动期失败（同样是模型解析期硬失败），错误信息点名结构体、字段、列名与该怎么改。
 > `SoftDeleteField` / `OptimisticField` 的**约定名匹配**同样校验类型：命中了同名但类型不支持的字段时
 > 此前是「静默不启用」（软删除 / 乐观锁对该表永久失效），现在也改为 panic，逃生口分别是 `,nologic` 与 `,noversion`。
 
-> ⚠️ **复合主键尚未支持，声明多个 `pk` 会直接 panic。**
-> 给两个及以上 `,pk` 列时，模型解析阶段即抛错：
-> `orm: 结构体 T 声明了 2 个主键列（tenant_id, user_id），但复合主键尚未支持；请只保留一个 ,pk 列，或改用显式条件（Eq / In）代替按主键操作`。
->
-> 之所以选择「硬失败」而不是「只取一个」：在加上这道闸门之前，多出来的 `,pk` 是**静默截断**的 ——
-> 主键只认最后一列，`DeleteById` / `UpdateById` / `Upsert` 生成的 WHERE 会少一半条件，
-> **可能命中并改写多行**；`AutoMigrate` 还会为每个 `,pk` 列各生成一个内联 `PRIMARY KEY`，
-> 产出 MySQL 1068 / PG `multiple primary keys` 级别的非法 DDL —— 两者都不报错、不警告。
+> 🔑 **复合主键（多个 `,pk` 列）**：给两列及以上声明 `,pk` 即复合主键，`AutoMigrate` / `PlanMigrate` 生成表级 `PRIMARY KEY (a, b)`；主键条件按声明顺序生成（`"tenant_id" = ? AND "user_id" = ?`），批量元组用 OR-of-AND，不依赖行值 `IN` 的方言差异。单列主键的 SQL 形状保持一字不变。
+> - **按主键 API 变参传齐**：`SelectById / DeleteById / ForceDeleteById(ctx, db, 1, 10)`，个数不等于主键列数返回 `ErrInvalidArgument`；批量按主键用元组入口 `SelectByKeys / DeleteByKeys / ForceDeleteByKeys(ctx, db, []any{1, 10}, ...)` 与 `UpdateByKeySets(ctx, db, []any{1, 10}, sets)` / `UpdateByKeysSets(ctx, db, [][]any{{1, 10}, {1, 20}}, sets)`；`SelectByIds / DeleteByIds / UpdateByIds` 等单值主键 API 用在复合主键模型上直接报错并指向替代入口。
+> - **`Upsert / BatchUpsert`**：`conflictCols` 传 `nil` 时默认**全部主键列**。
+> - **`Save`**：主键全零走 INSERT，否则按全部主键列 UPDATE 全列，命中 0 行返回 `ErrNotFound`。
+> - **硬边界**：复合主键不能含 `,autoincrement`（三方言都不支持复合自增键，解析期 panic）；`Preload` 的 has_many / has_one / belongs_to 要求父表（或 belongs_to 目标）为单列主键（外键约定 `<type>_id` 猜不出复合外键，调用时显式报错）。
 
 > ⚠️ **最常见的坑：`db` tag 必须用双引号包裹。**
 > 正确：`db:"id,pk,autoincrement"`（引号包裹）
@@ -412,6 +411,8 @@ err = db.Transaction(ctx, func(tx *orm.DB) error {
 > 中途失败前面已更新的行不回滚；**主键为零值直接报错**（批量更新不做插入，主键为零通常是
 > 实体组装出错）；空切片是空操作（返回 nil）。好处是它完整支持乐观锁 —— 逐行比对、逐行
 > 自增版本，任一行冲突即中断并返回 `ErrOptimisticLock`。
+>
+> **复合主键模型**：`SelectById / DeleteById / ForceDeleteById` 变参传齐各主键列（如 `SelectById[Member](ctx, db, 1, 10)`），批量走元组入口 `SelectByKeys / DeleteByKeys / ForceDeleteByKeys` 与 `UpdateByKeySets / UpdateByKeysSets`（每个元组按主键列声明顺序给出）；`SelectByIds / DeleteByIds / UpdateByIdsSets` 等单值主键入口用在复合主键模型上会直接报错并给出替代函数。
 
 ### 条件查询列表（SelectList）
 
@@ -1364,7 +1365,7 @@ list, err := orm.SelectList(ctx, db, orm.NewQuery[User]().
 
 ### Upsert（插入或更新）
 
-`Upsert / BatchUpsert` 一套 API 适配三种方言；冲突键**默认主键**，也可经可变参数 `conflictCols ...string` 覆盖（需对应唯一索引）。更新列 = 全部可写列减去冲突键；无可更新列时退化为 `DO NOTHING`（PG/SQLite）或等价无操作（MySQL）。
+`Upsert / BatchUpsert` 一套 API 适配三种方言；冲突键**默认全部主键列**（单列主键即那一列，复合主键为按声明顺序的全部 `,pk` 列），也可经第 4 个参数 `conflictCols []string` 覆盖（需对应唯一索引）。更新列 = 全部可写列减去冲突键；无可更新列时退化为 `DO NOTHING`（PG/SQLite）或等价无操作（MySQL）。
 
 ```go
 // PG: INSERT ... ON CONFLICT ("id") DO UPDATE SET "name" = EXCLUDED."name", ...
@@ -1555,9 +1556,62 @@ db, _ := orm.Open(orm.Config{Driver: "postgres", DSN: dsn, StrictTypeCheck: true
 - **主键 / 自增列缺失 → 报错**：在已有表上补主键要给存量行凭空造唯一值，SQLite 的 `ADD COLUMN` 更是明确不接受 `PRIMARY KEY` / `AUTOINCREMENT`。请手工迁移或重建表。
 - **`,unique` 列补齐时建的是 `CREATE UNIQUE INDEX` 而不是内联 `UNIQUE` 约束**：SQLite 的 `ADD COLUMN` 同样不接受 `UNIQUE` 修饰。唯一性保证等价，但报错文案与 `ON CONFLICT` 的目标名与内联约束不同。
 
-> 当前 AutoMigrate **不会删除结构体里已移除的列**、**也不会修改已有列的类型 / 长度**（保守策略，避免误删数据）；需要改列类型 / 删列请走原生 SQL（`RawExec`）或专业迁移工具。开启 `Config.StrictTypeCheck` 后至少会把类型漂移**显式报出来**（见上文「类型漂移检测」），报错不会自动 ALTER。
+> 当前 AutoMigrate **不会删除结构体里已移除的列**、**也不会修改已有列的类型 / 长度**（保守策略，避免误删数据）。需要改列类型 / 重命名 / 删列请用下方 `PlanMigrate / ApplyMigrate`（带破坏性门禁与逐条 SQL 的迁移计划）；数据回填等有状态演进用 `Migrate` 版本化迁移。开启 `Config.StrictTypeCheck` 后至少会把类型漂移**显式报出来**（见上文「类型漂移检测」），报错不会自动 ALTER。
 >
 > 另注：读取表结构的元数据查询**走主库**（读写分离下不会发到副本）——副本的 DDL 可能滞后于主库，在副本上看列会得出与真实结构相反的结论。自实现方言若不声明 `DialectKinder`、也不是内置三方言，框架无从知道它的系统表长什么样，会退化为「仅建表」。
+
+### 迁移计划（PlanMigrate / ApplyMigrate）：改类型 / 重命名 / 删列
+
+`AutoMigrate` 刻意「只增不减」。模型演进需要**改列类型、列重命名或删列**时，先用 `PlanMigrate` 看差异（只读、返回将执行的 SQL），确认后用 `ApplyMigrate` 按序执行（单个事务）：
+
+```go
+opts := orm.MigrateOptions{
+    // 重命名无法从模型推断，必须显式声明；不声明时旧列会被当多余列删掉、新列当缺失列补出，旧数据就丢了
+    Renames: []orm.ColumnRename{{Table: "users", From: "name", To: "full_name"}},
+}
+ops, err := orm.PlanMigrate(ctx, db, opts, &User{}) // 只读：只发系统表自省查询，返回 []orm.SchemaOp
+if err != nil {
+    panic(err)
+}
+for _, op := range ops {
+    fmt.Println(op.Kind, op.Table, op.Column, op.Destructive, op.SQL)
+}
+
+// 计划含破坏性操作（删列、SQLite 重建表）时，未设置 AllowDestructive 会拒绝执行任何 DDL
+ops, err = orm.ApplyMigrate(ctx, db, orm.MigrateOptions{
+    Renames:          opts.Renames,
+    AllowDestructive: true, // 确认允许丢失数据后打开
+}, &User{})
+```
+
+- **操作顺序固定**：建表 → 重命名 → 删列 → 补列 → 改类型 → 补索引；`SchemaOp{Kind, Table, Column, From, To, Detail, SQL, Destructive}`，`Kind` 取值 `create_table / rename_column / drop_column / add_column / alter_column_type / rebuild_table / create_index`。
+- **破坏性门禁**：计划里只要有一条 `Destructive` 操作（`drop_column`、SQLite 的 `rebuild_table`），`ApplyMigrate` 默认**一条 DDL 都不执行**，返回计划与列出危险操作的错误。
+- **重命名幂等**：`ColumnRename.Table` 是含前缀的物理表名（大小写不敏感）；表不存在、或目标列已在库中（重命名已应用）时自动跳过，同一份 opts 可在每次启动反复调用。
+- **方言差异**：PG `ALTER TABLE ... RENAME COLUMN` / `ALTER COLUMN ... TYPE ... USING col::T`；MySQL `RENAME COLUMN` / `MODIFY COLUMN`（保留可空性、默认值、自增、排序规则与 `ON UPDATE`）；SQLite 没有 `ALTER COLUMN`，删列与改类型合并为一条 `rebuild_table`（建临时表 → 复制数据 → 删旧表 → 改名 → 重建模型声明的索引，新增列取默认值或 NULL）。
+- **边界**：索引只增不删（与 AutoMigrate 同口径）；重命名后旧索引名不会自动跟随；PG / SQLite 失败整体回滚，MySQL 的 DDL 隐式提交（失败后需人工核对）；自定义方言未实现 `DialectKinder` 时返回包装 `ErrNotSupported` 的错误。
+
+### 版本化迁移（Migrate / AppliedMigrations）
+
+数据回填、约束调整等无法从模型推导的**有状态演进**，用带版本号的迁移脚本：
+
+```go
+migrations := []orm.Migration{
+    {Version: "20261222_01_add_email", Name: "加 email 列", Up: []string{
+        "ALTER TABLE \"users\" ADD COLUMN \"email\" TEXT",
+    }},
+    {Version: "20261222_02_backfill_email", Name: "回填 email", UpFunc: func(ctx context.Context, tx *orm.DB) error {
+        _, err := orm.RawExec(ctx, tx, "UPDATE users SET email = ? WHERE email IS NULL", "noreply@example.com")
+        return err
+    }},
+}
+err := orm.Migrate(ctx, db, migrations...)
+applied, err := orm.AppliedMigrations(ctx, db) // 按 Version 升序的 []orm.AppliedMigration{Version, Name, AppliedAt}
+```
+
+- 按传入顺序依次执行（不按 Version 排序，调用方自己排好）；已应用的 Version 自动跳过 —— 幂等来自历史表 `orm_schema_migrations`（`orm.MigrationTable`），不依赖 DDL 的 `IF NOT EXISTS`。
+- 每条迁移在**独立事务**中执行：`Up` 语句 → `UpFunc` → 写历史记录（`applied_at` 以 RFC3339Nano 文本存储）；任一步失败整体回滚且不记入历史、后续版本不再执行，修复后重跑从失败那条继续。
+- 参数校验：Version 非空且不重复、`Up` 与 `UpFunc` 至少提供一个，否则返回 `ErrInvalidArgument` 且不触库；空迁移列表直接返回 nil。
+- **注意**：MySQL 的 DDL 隐式提交（无法回滚），含 DDL 的迁移在 MySQL 上失败时可能已留下部分变更；并发执行不加锁，多实例部署请用分布式锁或单实例执行。
 
 ## 表结构自省（TableExists / ColumnExists / DescribeTable）
 
@@ -1718,7 +1772,7 @@ cities, err := orm.SelectList(ctx, db,
 - 钩子（`BeforeCreate / AfterUpdate` 等，实体级回调——当前 `Hook` 是 SQL 生命周期级，二者定位不同，后续可扩展）
 - ✅ 聚合结果的分组映射 —— 已在 v0.1.13 通过 `SelectSum` / `SelectCount` 聚合投影 + `Aggregate[DTO]` 落地（`SelectCol` 补上了类型安全的列选择；`Select(cols ...string)` 的字符串形式保留兼容）
 - ✅ 关联预加载 / 关联映射（relation preload / association mapping）—— 已在 v0.1.7 通过 `Preload` / `PreloadOne` 落地
-- ✅ 数据库迁移（migration）—— 已在 v0.1.7 通过 `AutoMigrate` 落地（建表 + 二级索引，暂不含删列 / 改列类型）
+- ✅ 数据库迁移（migration）—— 已在 v0.1.7 通过 `AutoMigrate` 落地（建表 + 补列 + 二级索引）；改类型 / 重命名 / 删列由 `PlanMigrate / ApplyMigrate`、有状态演进由版本化 `Migrate` 承担
 
 ---
 

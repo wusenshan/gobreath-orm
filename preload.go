@@ -80,7 +80,7 @@ func preloadReflect(ctx context.Context, db *DB, slice reflect.Value, relations 
 
 		childElemType := derefType(sf.Type)
 		childMeta := getMetaByType(childElemType)
-		if childMeta.pk == nil {
+		if !childMeta.hasPK() {
 			return fmt.Errorf("orm: Preload 子类型 %s 无主键，无法关联", childMeta.table)
 		}
 		// 校验关联字段的类型与关系种类匹配：has_many 字段必须是切片，
@@ -102,6 +102,13 @@ func preloadReflect(ctx context.Context, db *DB, slice reflect.Value, relations 
 		var parentKeyValues []any // has_many/has_one：父主键集合；belongs_to：父外键值集合
 		switch kind {
 		case "belongs_to":
+			// belongs_to 用「父表外键列 = 子表主键」关联：子表是复合主键时，
+			// 单个父外键列无从匹配多列主键（拼 IN 只能取一列，会静默关联错行）。
+			if childMeta.compositePK() {
+				return fmt.Errorf("orm: Preload 关系 %q（belongs_to）的目标类型 %s 是复合主键（%s）："+
+					"父表的单列外键 %q 无法引用多列主键，请改用显式查询（SelectList / RawQuery）自行关联",
+					rel, childMeta.table, strings.Join(childMeta.pkColNames(), ", "), fk)
+			}
 			parentFKCol = fk
 			if parentFKCol == "" {
 				parentFKCol = toSnake(elemName(childElemType)) + "_id"
@@ -111,6 +118,14 @@ func preloadReflect(ctx context.Context, db *DB, slice reflect.Value, relations 
 			childFKCol = fk
 			if childFKCol == "" {
 				childFKCol = toSnake(parentTypeName) + "_id"
+			}
+			// has_many/has_one 用「子表外键列 = 父表主键」关联：父表是复合主键时，
+			// 单个子表外键列无法引用多列主键（collectPK 只取一列会静默漏关联/错关联）。
+			// 复合主键判断必须在 parentMeta.pk == nil 之前：复合主键时 pk 刻意留 nil。
+			if parentMeta.compositePK() {
+				return fmt.Errorf("orm: Preload 关系 %q（%s）的父类型 %s 是复合主键（%s）："+
+					"子表的单列外键 %q 无法引用多列主键，请改用显式查询（SelectList / RawQuery）自行关联",
+					rel, kind, parentMeta.table, strings.Join(parentMeta.pkColNames(), ", "), childFKCol)
 			}
 			// 这一支要拿父主键去拼 `IN (...)`，父类型没有主键时
 			// collectPK 会在 meta.pk.colName 上 nil 解引用直接 panic。

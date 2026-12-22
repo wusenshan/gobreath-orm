@@ -119,36 +119,81 @@ func migrateStatements(meta *modelMeta, d Dialect, prefix string) []string {
 // migratePlan 把 DDL 拆成「建表」与「二级索引」两部分返回。
 //
 // 拆开是为了让 AutoMigrate 能在两者之间插入「补齐缺失列」——索引必须建在列已存在之后。
+//
+// 主键约束：单列主键内联在列定义上（PG SERIAL PRIMARY KEY / MySQL AUTO_INCREMENT
+// PRIMARY KEY / SQLite INTEGER PRIMARY KEY AUTOINCREMENT；普通单列主键 base PRIMARY KEY）；
+// 复合主键不逐列内联（否则三方言都会报「多个主键」），改在表尾追加表级
+// `PRIMARY KEY ("a", "b")`，列顺序即主键列声明顺序。
 func migratePlan(meta *modelMeta, d Dialect, prefix string) (string, []string) {
 	table := quoteTable(meta.finalTable(prefix), d)
+	defs := modelIndexDefs(meta, d, prefix, table)
+	indexes := make([]string, len(defs))
+	for i := range defs {
+		indexes[i] = defs[i].sql
+	}
+	create := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (\n%s\n)", table, tableColumnsBody(meta, d))
+	return create, indexes
+}
+
+// tableColumnsBody 生成 CREATE TABLE 括号内的列定义清单（含表尾复合主键约束）。
+// migratePlan 与 SQLite 重建表共用，保证「新建表」与「重建表」的列形态完全一致。
+func tableColumnsBody(meta *modelMeta, d Dialect) string {
+	composite := meta.compositePK()
 	var cols []string
-	var indexes []string
 	for i := range meta.fields {
 		f := meta.fields[i]
 		if f.ignore {
 			continue
 		}
-		def := fmt.Sprintf("%s %s", d.QuoteIdent(f.colName), columnSQL(f, d))
+		def := fmt.Sprintf("%s %s", d.QuoteIdent(f.colName), columnSQLMode(f, d, !composite))
 		if f.unique {
 			def += " UNIQUE"
 		}
 		cols = append(cols, "  "+def)
+	}
+	if composite {
+		cols = append(cols, "  PRIMARY KEY ("+quoteCols(meta.pkColNames(), d)+")")
+	}
+	return strings.Join(cols, ",\n")
+}
+
+// indexDef 描述模型声明的一条二级索引（单列 `,index`、复合 `,index:a+b`、
+// 复合唯一 `,unique:a+b` 生成的索引）；列定义内联的 `,unique` 单列 UNIQUE 不在其中
+// （它属于建表/加列语句的一部分）。
+type indexDef struct {
+	name   string
+	cols   []string
+	unique bool
+	sql    string
+}
+
+// modelIndexDefs 按字段声明顺序列出模型声明的全部二级索引与复合索引。
+// migratePlan 与 PlanMigrate（发现缺失索引）共用，保证「建表时建的索引」与
+// 「后补的索引」名字、列序、SQL 完全同源。
+func modelIndexDefs(meta *modelMeta, d Dialect, prefix, table string) []indexDef {
+	var defs []indexDef
+	for i := range meta.fields {
+		f := meta.fields[i]
+		if f.ignore {
+			continue
+		}
 		if f.index {
-			indexes = append(indexes, createIndexSQL(d, indexName(prefix, meta, f.colName), table, []string{f.colName}))
+			name := indexName(prefix, meta, f.colName)
+			cols := []string{f.colName}
+			defs = append(defs, indexDef{name: name, cols: cols, sql: createIndexSQL(d, name, table, cols)})
 		}
 		if len(f.indexWith) > 0 {
 			members := append([]string{f.colName}, f.indexWith...)
-			indexes = append(indexes, createIndexSQL(d, compositeIndexName(prefix, meta, "idx_", members), table, members))
+			name := compositeIndexName(prefix, meta, "idx_", members)
+			defs = append(defs, indexDef{name: name, cols: members, sql: createIndexSQL(d, name, table, members)})
 		}
 		if len(f.uniqueWith) > 0 {
 			members := append([]string{f.colName}, f.uniqueWith...)
-			indexes = append(indexes, createUniqueIndexSQL(d, compositeIndexName(prefix, meta, "uidx_", members), table, members))
+			name := compositeIndexName(prefix, meta, "uidx_", members)
+			defs = append(defs, indexDef{name: name, cols: members, unique: true, sql: createUniqueIndexSQL(d, name, table, members)})
 		}
 	}
-	// 主键约束：若已在内联列定义（PG SERIAL PRIMARY KEY / MySQL AUTO_INCREMENT PRIMARY KEY /
-	// SQLite INTEGER PRIMARY KEY AUTOINCREMENT）则不再追加独立 PRIMARY KEY 子句。
-	create := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (\n%s\n)", table, strings.Join(cols, ",\n"))
-	return create, indexes
+	return defs
 }
 
 // indexName 生成索引名：<前缀><表名>_<列名>，表名里的 "." 换成 "_"（避免跨库名带点）。
@@ -592,7 +637,12 @@ func dialectKindKnown(d Dialect) (string, bool) {
 }
 
 // columnSQL 根据字段 Go 类型与方言推导列定义（含主键/自增修饰，不含 UNIQUE）。
-func columnSQL(f fieldInfo, d Dialect) string {
+func columnSQL(f fieldInfo, d Dialect) string { return columnSQLMode(f, d, true) }
+
+// columnSQLMode 是 columnSQL 的可控变体：inlinePK=false 时不输出内联 PRIMARY KEY
+// （复合主键的列不逐列标主键，改由表级 PRIMARY KEY (a, b) 约束表达；复合主键
+// 不含自增列，parseMeta 已拦，故自增分支只可能出现在 inlinePK=true 的单列主键上）。
+func columnSQLMode(f fieldInfo, d Dialect, inlinePK bool) string {
 	kind := dialectKind(d)
 	if f.vector {
 		dim := f.vectorDim
@@ -634,10 +684,18 @@ func columnSQL(f fieldInfo, d Dialect) string {
 	}
 
 	base := baseTypeSQL(f.typ, kind)
-	if f.pk {
+	if f.pk && inlinePK {
 		return base + " PRIMARY KEY"
 	}
 	return base
+}
+
+// columnTypeSQL 返回列的纯类型声明（不含 PRIMARY KEY / AUTOINCREMENT / UNIQUE 修饰），
+// 供迁移计划的 ALTER COLUMN TYPE / MODIFY COLUMN / SQLite 重建表使用。
+func columnTypeSQL(f fieldInfo, d Dialect) string {
+	g := f
+	g.pk, g.autoInc, g.unique = false, false, false
+	return columnSQLMode(g, d, false)
 }
 
 // baseTypeSQL 把 Go 类型映射到方言无关的列类型（不含主键/自增修饰）。

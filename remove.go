@@ -33,6 +33,8 @@ type RemoveEvent struct {
 	Rows any
 	// PKs 是各行主键的归一化字符串（keyOf 口径：数值统一十进制、[]byte 按数字/文本
 	// 归一），顺序与 Rows 一致 —— 想打日志不必反射回具体类型，直接用 PKs。
+	// 单列主键即该列的 keyOf（如 "n:1"）；复合主键为各主键列 keyOf 按声明顺序用
+	// "|" 拼接（如 "n:1|n:2"，各段自带类型前缀，值含分隔符也不会混淆）。
 	PKs []string
 }
 
@@ -84,6 +86,7 @@ func (db *DB) emitRemove(ev RemoveEvent) {
 //
 // 语义要点：
 //   - 实体主键为零值直接报错（实体组装错误的典型信号，静默跳过比报错危险）；
+//   - 复合主键实体的每个主键列都必须非零，WHERE 按全部主键列组合匹配；
 //   - 空实体列表返回 ErrInvalidArgument；
 //   - 主键非零但记录不存在的实体只是不参与删除（捕获阶段查不到），不算错误；
 //   - 先查后删不是原子的：需要「查出来的行一定还在」的强一致请包在
@@ -92,29 +95,31 @@ func (db *DB) emitRemove(ev RemoveEvent) {
 //     RemoveListener。
 func Remove[T any](ctx context.Context, db *DB, entities ...*T) (int64, error) {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return 0, fmt.Errorf("orm: %s 无主键，无法 Remove（按主键物理删除需要主键）", meta.table)
 	}
 	if len(entities) == 0 {
 		return 0, fmt.Errorf("orm: Remove: %w：空实体列表（单个实体直接传 &entity，不是 entity）", ErrInvalidArgument)
 	}
-	pks := make([]any, len(entities))
+	keys := make([][]any, len(entities))
 	for i, e := range entities {
 		if e == nil {
 			return 0, fmt.Errorf("orm: Remove: 第 %d 个实体为 nil，无法提取主键", i)
 		}
-		v, err := argFor(meta, reflect.ValueOf(e).Elem(), meta.pk.colName)
+		vals, err := pkValuesFromEntity(meta, reflect.ValueOf(e).Elem())
 		if err != nil {
-			return 0, fmt.Errorf("orm: Remove: 第 %d 个实体的主键列 %q 读取失败：%w", i, meta.pk.colName, err)
+			return 0, fmt.Errorf("orm: Remove: 第 %d 个实体读取主键失败：%w", i, err)
 		}
-		if _, ok := keyOf(v); !ok {
-			return 0, fmt.Errorf("orm: Remove: 第 %d 个实体的主键为零值（列 %q）—— 通常是实体组装出错（漏扫描 / 拷贝丢主键），按主键删除不静默跳过", i, meta.pk.colName)
+		for j, pf := range meta.pks {
+			if _, ok := keyOf(vals[j]); !ok {
+				return 0, fmt.Errorf("orm: Remove: 第 %d 个实体的主键为零值（列 %q）—— 通常是实体组装出错（漏扫描 / 拷贝丢主键），按主键删除不静默跳过", i, pf.colName)
+			}
 		}
-		pks[i] = v
+		keys[i] = vals
 	}
 	// 捕获阶段不带逻辑删除条件：穿透软删的语义就是「这些行（哪怕已被软删）连同
 	// 它们的数据一起物理消失」，钩子看到的快照必须覆盖所有将被 DELETE 的行。
-	rows, err := captureRowsByPKs[T](ctx, db, meta, pks)
+	rows, err := captureRowsByPKs[T](ctx, db, meta, keys)
 	if err != nil {
 		return 0, err
 	}
@@ -186,7 +191,7 @@ func RemoveQuery[T any](ctx context.Context, db *DB, q *Query[T]) ([]*T, int64, 
 //   - 表名不匹配、主键缺失都会在**任何 DELETE 下发之前**失败。
 func RemoveSQL[T any](ctx context.Context, db *DB, query string, args ...any) ([]*T, int64, error) {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return nil, 0, fmt.Errorf("orm: %s 无主键，无法 RemoveSQL（按主键物理删除需要主键）", meta.table)
 	}
 	trimmed := strings.TrimSpace(query)
@@ -226,19 +231,23 @@ func removeByPKs[T any](ctx context.Context, db *DB, meta *modelMeta, rows []*T)
 	}
 	d := db.dialect
 	table := meta.finalTable(db.prefix)
+	tuples := make([][]any, len(rows))
 	keys := make([]string, len(rows))
-	vals := make([]any, len(rows))
 	for i, e := range rows {
-		v, err := argFor(meta, reflect.ValueOf(e).Elem(), meta.pk.colName)
+		vals, err := pkValuesFromEntity(meta, reflect.ValueOf(e).Elem())
 		if err != nil {
-			return 0, fmt.Errorf("orm: Remove: 第 %d 行的主键列 %q 读取失败：%w（SELECT 投影需包含主键列）", i, meta.pk.colName, err)
+			return 0, fmt.Errorf("orm: Remove: 第 %d 行读取主键失败：%w（SELECT 投影需包含主键列）", i, err)
 		}
-		k, ok := keyOf(v)
-		if !ok {
-			return 0, fmt.Errorf("orm: Remove: 第 %d 行的主键为零值（列 %q）—— SELECT 投影必须包含主键列，按主键删除不静默跳过", i, meta.pk.colName)
+		parts := make([]string, len(vals))
+		for j, pf := range meta.pks {
+			k, ok := keyOf(vals[j])
+			if !ok {
+				return 0, fmt.Errorf("orm: Remove: 第 %d 行的主键为零值（列 %q）—— SELECT 投影必须包含主键列，按主键删除不静默跳过", i, pf.colName)
+			}
+			parts[j] = k
 		}
-		keys[i] = k
-		vals[i] = v
+		tuples[i] = vals
+		keys[i] = strings.Join(parts, "|")
 	}
 	var total int64
 	for start := 0; start < len(rows); start += removeInChunk {
@@ -246,9 +255,9 @@ func removeByPKs[T any](ctx context.Context, db *DB, meta *modelMeta, rows []*T)
 		if end > len(rows) {
 			end = len(rows)
 		}
-		inPh, args := idsIN(d, 1, vals[start:end])
-		sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
-			quoteTable(table, d), d.QuoteIdent(meta.pk.colName), inPh)
+		// 单列主键：WHERE "pk" IN (?, ...)；复合主键：WHERE ("a" = ? AND "b" = ?) OR (...)。
+		w, args := pkTupleWhere(meta, d, tuples[start:end], 1)
+		sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s", quoteTable(table, d), w)
 		res, err := db.execContext(ctx, sqlStr, args...)
 		if err != nil {
 			return total, fmt.Errorf("orm: Remove 第 %d~%d 行删除失败：%w", start, end-1, err)
@@ -272,12 +281,12 @@ func removeByPKs[T any](ctx context.Context, db *DB, meta *modelMeta, rows []*T)
 	return total, nil
 }
 
-// captureRowsByPKs 按主键集合捞行快照（SELECT *，不带逻辑删除条件 —— 穿透软删）。
-func captureRowsByPKs[T any](ctx context.Context, db *DB, meta *modelMeta, pks []any) ([]*T, error) {
+// captureRowsByPKs 按主键元组集合捞行快照（SELECT *，不带逻辑删除条件 —— 穿透软删）。
+func captureRowsByPKs[T any](ctx context.Context, db *DB, meta *modelMeta, keys [][]any) ([]*T, error) {
 	d := db.dialect
-	inPh, args := idsIN(d, 1, pks)
-	sqlStr := fmt.Sprintf("SELECT * FROM %s WHERE %s IN (%s)",
-		quoteTable(meta.finalTable(db.prefix), d), d.QuoteIdent(meta.pk.colName), inPh)
+	w, args := pkTupleWhere(meta, d, keys, 1)
+	sqlStr := fmt.Sprintf("SELECT * FROM %s WHERE %s",
+		quoteTable(meta.finalTable(db.prefix), d), w)
 	rws, err := db.queryContext(ctx, sqlStr, args...)
 	if err != nil {
 		return nil, err

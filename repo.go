@@ -40,8 +40,9 @@ func (r *Repo[T]) BatchInsert(ctx context.Context, entities []T, opts ...WriteOp
 	return BatchInsert[T](ctx, r.db, entities, opts...)
 }
 
-func (r *Repo[T]) SelectById(ctx context.Context, id any) (*T, error) {
-	return SelectById[T](ctx, r.db, id)
+// SelectById 按主键查询单条：单列主键传一个值，复合主键按声明顺序传全部主键值。
+func (r *Repo[T]) SelectById(ctx context.Context, pk ...any) (*T, error) {
+	return SelectById[T](ctx, r.db, pk...)
 }
 
 func (r *Repo[T]) SelectList(ctx context.Context, q *Query[T]) ([]T, error) {
@@ -92,22 +93,50 @@ func (r *Repo[T]) UpdatePartial(ctx context.Context, q *Query[T], sets map[strin
 	return UpdatePartial[T](ctx, r.db, q, sets)
 }
 
-// UpdateByIdSets 按主键更新 map 指定的字段（支持乐观锁版本列）。
+// UpdateByIdSets 按主键更新 map 指定的字段（支持乐观锁版本列；仅单列主键）。
 func (r *Repo[T]) UpdateByIdSets(ctx context.Context, id any, sets map[string]any) (int64, error) {
 	return UpdateByIdSets[T](ctx, r.db, id, sets)
 }
 
-func (r *Repo[T]) DeleteById(ctx context.Context, id any) error {
-	return DeleteById[T](ctx, r.db, id)
+// ---- 按主键元组（复合主键批量形态）----
+
+// SelectByKeys 按主键元组列表批量查询：每个主键是一组按主键列声明顺序排列的值。
+func (r *Repo[T]) SelectByKeys(ctx context.Context, keys ...[]any) ([]T, error) {
+	return SelectByKeys[T](ctx, r.db, keys...)
+}
+
+// DeleteByKeys 按主键元组列表批量删除（逻辑删除列生效时走逻辑删除）。
+func (r *Repo[T]) DeleteByKeys(ctx context.Context, keys ...[]any) (int64, error) {
+	return DeleteByKeys[T](ctx, r.db, keys...)
+}
+
+// ForceDeleteByKeys 无视逻辑删除列，按主键元组列表物理删除。
+func (r *Repo[T]) ForceDeleteByKeys(ctx context.Context, keys ...[]any) (int64, error) {
+	return ForceDeleteByKeys[T](ctx, r.db, keys...)
+}
+
+// UpdateByKeySets 按一组主键值更新 map 指定的字段（单行，支持乐观锁版本列）。
+func (r *Repo[T]) UpdateByKeySets(ctx context.Context, key []any, sets map[string]any) (int64, error) {
+	return UpdateByKeySets[T](ctx, r.db, key, sets)
+}
+
+// UpdateByKeysSets 按主键元组列表更新 map 指定的字段（批量，不支持乐观锁）。
+func (r *Repo[T]) UpdateByKeysSets(ctx context.Context, keys [][]any, sets map[string]any) (int64, error) {
+	return UpdateByKeysSets[T](ctx, r.db, keys, sets)
+}
+
+// DeleteById 按主键删除（逻辑删除列生效时走逻辑删除）：单列主键传一个值，复合主键按声明顺序传全部主键值。
+func (r *Repo[T]) DeleteById(ctx context.Context, pk ...any) error {
+	return DeleteById[T](ctx, r.db, pk...)
 }
 
 func (r *Repo[T]) Delete(ctx context.Context, q *Query[T]) error {
 	return Delete[T](ctx, r.db, q)
 }
 
-// ForceDeleteById 无视逻辑删除列，按主键物理删除。
-func (r *Repo[T]) ForceDeleteById(ctx context.Context, id any) error {
-	return ForceDeleteById[T](ctx, r.db, id)
+// ForceDeleteById 无视逻辑删除列，按主键物理删除：单列主键传一个值，复合主键按声明顺序传全部主键值。
+func (r *Repo[T]) ForceDeleteById(ctx context.Context, pk ...any) error {
+	return ForceDeleteById[T](ctx, r.db, pk...)
 }
 
 // ForceDelete 无视逻辑删除列，按查询条件物理删除。

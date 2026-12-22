@@ -413,10 +413,11 @@ func Upsert[T any](ctx context.Context, db *DB, entity *T, conflictCols []string
 	}
 	cc := conflictCols
 	if len(cc) == 0 {
-		if meta.pk == nil {
+		if !meta.hasPK() {
 			return fmt.Errorf("orm: %s 无主键且未指定冲突键，无法 Upsert", meta.table)
 		}
-		cc = []string{meta.pk.colName}
+		// 单列主键 → [pk]；复合主键 → 全部主键列（按声明顺序），即 ON CONFLICT/PK 的默认冲突键。
+		cc = meta.pkColNames()
 	}
 	if err := checkConflictCols(meta, cc, "Upsert"); err != nil {
 		return err
@@ -636,10 +637,10 @@ func BatchUpsert[T any](ctx context.Context, db *DB, entities []T, conflictCols 
 	}
 	cc := conflictCols
 	if len(cc) == 0 {
-		if meta.pk == nil {
+		if !meta.hasPK() {
 			return fmt.Errorf("orm: %s 无主键且未指定冲突键，无法 BatchUpsert", meta.table)
 		}
-		cc = []string{meta.pk.colName}
+		cc = meta.pkColNames()
 	}
 	if err := checkConflictCols(meta, cc, "BatchUpsert"); err != nil {
 		return err
@@ -791,18 +792,27 @@ func batchUpsertBackfillReturning[T any](ctx context.Context, db *DB, d upsertRe
 // ---- 查询 ----
 
 // SelectById 按主键查询单条；未命中返回 ErrNotFound。自动过滤已逻辑删除的行。
-func SelectById[T any](ctx context.Context, db *DB, id any) (*T, error) {
+//
+// 主键参数为变参：单列主键传一个值（SelectById(ctx, db, 1)）；复合主键按主键列的
+// 声明顺序依次传值（SelectById(ctx, db, tenantID, userID)）。参数个数与主键列数
+// 不匹配时直接报错（包装 ErrInvalidArgument），不会静默少条件。
+func SelectById[T any](ctx context.Context, db *DB, pk ...any) (*T, error) {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return nil, fmt.Errorf("orm: %s 无主键，无法 SelectById", meta.table)
 	}
-	sqlStr := fmt.Sprintf("SELECT * FROM %s WHERE %s = %s",
-		quoteTable(meta.finalTable(db.prefix), db.dialect),
-		db.dialect.QuoteIdent(meta.pk.colName), db.dialect.Placeholder(1))
-	if s := logicSuffix(resolveLogic(meta, db), db.dialect, false); s != "" {
+	if len(pk) != len(meta.pks) {
+		return nil, pkArgCountErr(meta, "SelectById", len(pk))
+	}
+	d := db.dialect
+	phIdx := 0
+	nextPh := func() string { phIdx++; return d.Placeholder(phIdx) }
+	sqlStr := fmt.Sprintf("SELECT * FROM %s WHERE %s",
+		quoteTable(meta.finalTable(db.prefix), d), pkEqWhere(meta, d, nextPh))
+	if s := logicSuffix(resolveLogic(meta, db), d, false); s != "" {
 		sqlStr += " AND " + s
 	}
-	rows, err := db.queryContext(ctx, sqlStr, id)
+	rows, err := db.queryContext(ctx, sqlStr, pk...)
 	if err != nil {
 		return nil, err
 	}
@@ -968,7 +978,7 @@ func Page[T any](ctx context.Context, db *DB, q *Query[T], page, size int) (*Pag
 // 三个主方言（PG / MySQL / SQLite）的 RowsAffected 均可靠，不影响既有调用方。
 func updateByIdImpl[T any](ctx context.Context, db *DB, entity *T, opts ...WriteOption) (int64, error) {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return 0, fmt.Errorf("orm: %s 无主键，无法 UpdateById", meta.table)
 	}
 	cfg := applyWriteOptions(opts...)
@@ -1011,14 +1021,16 @@ func updateByIdImpl[T any](ctx context.Context, db *DB, entity *T, opts ...Write
 		// 乐观锁：SET version = version + 1
 		setParts = append(setParts, fmt.Sprintf("%s = %s + 1", db.dialect.QuoteIdent(vi.colName), db.dialect.QuoteIdent(vi.colName)))
 	}
-	pkVal, err := argFor(meta, ev, meta.pk.colName)
+	// 主键列（单列或复合，按声明顺序）全部进 WHERE：复合主键少任何一列都会放宽
+	// 命中范围（可能改写多行），所以这里按 meta.pks 全量生成且顺序与 argFor 一致。
+	pkVals, err := pkValuesFromEntity(meta, ev)
 	if err != nil {
 		return 0, err
 	}
-	args = append(args, pkVal)
-	sqlStr := fmt.Sprintf("UPDATE %s SET %s WHERE %s = %s",
+	args = append(args, pkVals...)
+	sqlStr := fmt.Sprintf("UPDATE %s SET %s WHERE %s",
 		quoteTable(meta.finalTable(db.prefix), db.dialect), strings.Join(setParts, ", "),
-		db.dialect.QuoteIdent(meta.pk.colName), nextPh())
+		pkEqWhere(meta, db.dialect, nextPh))
 	if vi != nil {
 		// 乐观锁：WHERE version = 期望的旧值
 		oldVer, err := argFor(meta, ev, vi.colName)
@@ -1298,13 +1310,42 @@ func queryTable[T any](q *Query[T], meta *modelMeta, db *DB) string {
 // 自动追加 "WHERE version = ?" 并 "SET version = version + 1"，受影响行数为 0
 // 时返回 ErrOptimisticLock；**sets 不含版本列时不碰版本列**（不判冲突、也不自增）。
 // field 名必须是模型中的真实列名，否则报错。返回受影响行数。
+//
+// 仅接受单列主键：复合主键模型请用 UpdateByKeySets（按主键元组更新）。
 func UpdateByIdSets[T any](ctx context.Context, db *DB, id any, sets map[string]any) (int64, error) {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return 0, fmt.Errorf("orm: %s 无主键，无法 UpdateByIdSets", meta.table)
 	}
+	if meta.compositePK() {
+		return 0, compositePKNotSupportedErr(meta, "UpdateByIdSets",
+			"请改用 UpdateByKeySets[T](ctx, db, []any{...}, sets)（按主键列声明顺序传值）或 UpdateByKeysSets 按主键元组列表更新")
+	}
+	return updateByKeySetsImpl(ctx, db, meta, []any{id}, sets, "UpdateByIdSets")
+}
+
+// UpdateByKeySets 按一组主键值更新 sets 指定的字段（单行部分更新）。
+//
+// key 的长度必须等于主键列数且顺序与声明一致：单列主键 []any{1}，
+// 复合主键 []any{tenantID, userID}。语义与 UpdateByIdSets 完全一致：
+// 自动跳过已逻辑删除的行；sets 含乐观锁版本列时追加 `WHERE version = 旧值`
+// 并自增版本，命中 0 行返回 ErrOptimisticLock；sets 不含版本列时不碰版本列；
+// 不允许修改主键列。空 sets / 元组长度不符返回错误（包装 ErrInvalidArgument）。
+func UpdateByKeySets[T any](ctx context.Context, db *DB, key []any, sets map[string]any) (int64, error) {
+	meta := getMeta[T]()
+	if !meta.hasPK() {
+		return 0, fmt.Errorf("orm: %s 无主键，无法 UpdateByKeySets", meta.table)
+	}
+	if err := validatePKTuple(meta, "UpdateByKeySets", key); err != nil {
+		return 0, err
+	}
+	return updateByKeySetsImpl(ctx, db, meta, key, sets, "UpdateByKeySets")
+}
+
+// updateByKeySetsImpl 是 UpdateByIdSets / UpdateByKeySets 的共用实现。
+func updateByKeySetsImpl(ctx context.Context, db *DB, meta *modelMeta, key []any, sets map[string]any, api string) (int64, error) {
 	if len(sets) == 0 {
-		return 0, fmt.Errorf("orm: UpdateByIdSets 至少需要一个字段")
+		return 0, fmt.Errorf("orm: %s 至少需要一个字段", api)
 	}
 	if err := checkSetCols(meta, sets); err != nil {
 		return 0, err
@@ -1354,10 +1395,10 @@ func UpdateByIdSets[T any](ctx context.Context, db *DB, id any, sets map[string]
 		// 会收到假的 ErrOptimisticLock（并没有并发写者）。
 		setParts = append(setParts, fmt.Sprintf("%s = %s + 1", d.QuoteIdent(vi.colName), d.QuoteIdent(vi.colName)))
 	}
-	args = append(args, id)
-	sqlStr := fmt.Sprintf("UPDATE %s SET %s WHERE %s = %s",
+	args = append(args, key...)
+	sqlStr := fmt.Sprintf("UPDATE %s SET %s WHERE %s",
 		quoteTable(meta.finalTable(db.prefix), d), strings.Join(setParts, ", "),
-		d.QuoteIdent(meta.pk.colName), nextPh())
+		pkEqWhere(meta, d, nextPh))
 	if hasVersion {
 		oldVer := sets[vi.colName]
 		sqlStr += fmt.Sprintf(" AND %s = %s", d.QuoteIdent(vi.colName), nextPh())
@@ -1384,28 +1425,38 @@ func UpdateByIdSets[T any](ctx context.Context, db *DB, id any, sets map[string]
 
 // DeleteById 按主键「逻辑删除」（若模型存在生效的逻辑删除列），否则物理删除。
 // 软删时只更新逻辑列（不触碰已删除行），如需物理删除请使用 ForceDeleteById。
-func DeleteById[T any](ctx context.Context, db *DB, id any) error {
+//
+// 与 SelectById 同样接受变参：单列主键传一个值，复合主键按声明顺序传全部主键值。
+func DeleteById[T any](ctx context.Context, db *DB, pk ...any) error {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return fmt.Errorf("orm: %s 无主键，无法 DeleteById", meta.table)
+	}
+	if len(pk) != len(meta.pks) {
+		return pkArgCountErr(meta, "DeleteById", len(pk))
 	}
 	d := db.dialect
 	if li := resolveLogic(meta, db); li != nil {
-		sqlStr := fmt.Sprintf("UPDATE %s SET %s = %s WHERE %s = %s",
+		phIdx := 1 // SET 子句的删除值占 Placeholder(1)，主键占位符从 2 起
+		nextPh := func() string { phIdx++; return d.Placeholder(phIdx) }
+		sqlStr := fmt.Sprintf("UPDATE %s SET %s = %s WHERE %s",
 			quoteTable(meta.finalTable(db.prefix), d),
 			d.QuoteIdent(li.col), d.Placeholder(1),
-			d.QuoteIdent(meta.pk.colName), d.Placeholder(2))
-		args := []any{li.deletedValue(), id}
+			pkEqWhere(meta, d, nextPh))
+		args := make([]any, 0, len(pk)+1)
+		args = append(args, li.deletedValue())
+		args = append(args, pk...)
 		if s := logicSuffix(li, d, false); s != "" {
 			sqlStr += " AND " + s
 		}
 		_, err := db.execContext(ctx, sqlStr, args...)
 		return err
 	}
-	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s = %s",
-		quoteTable(meta.finalTable(db.prefix), d),
-		d.QuoteIdent(meta.pk.colName), d.Placeholder(1))
-	_, err := db.execContext(ctx, sqlStr, id)
+	phIdx := 0
+	nextPh := func() string { phIdx++; return d.Placeholder(phIdx) }
+	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s",
+		quoteTable(meta.finalTable(db.prefix), d), pkEqWhere(meta, d, nextPh))
+	_, err := db.execContext(ctx, sqlStr, pk...)
 	return err
 }
 
@@ -1450,15 +1501,21 @@ func Delete[T any](ctx context.Context, db *DB, q *Query[T]) error {
 }
 
 // ForceDeleteById 无视逻辑删除列，按主键物理删除。
-func ForceDeleteById[T any](ctx context.Context, db *DB, id any) error {
+// 与 SelectById 同样接受变参：单列主键传一个值，复合主键按声明顺序传全部主键值。
+func ForceDeleteById[T any](ctx context.Context, db *DB, pk ...any) error {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return fmt.Errorf("orm: %s 无主键，无法 ForceDeleteById", meta.table)
 	}
-	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s = %s",
-		quoteTable(meta.finalTable(db.prefix), db.dialect),
-		db.dialect.QuoteIdent(meta.pk.colName), db.dialect.Placeholder(1))
-	_, err := db.execContext(ctx, sqlStr, id)
+	if len(pk) != len(meta.pks) {
+		return pkArgCountErr(meta, "ForceDeleteById", len(pk))
+	}
+	d := db.dialect
+	phIdx := 0
+	nextPh := func() string { phIdx++; return d.Placeholder(phIdx) }
+	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s",
+		quoteTable(meta.finalTable(db.prefix), d), pkEqWhere(meta, d, nextPh))
+	_, err := db.execContext(ctx, sqlStr, pk...)
 	return err
 }
 
@@ -1500,8 +1557,12 @@ func idsIN(d Dialect, startIdx int, ids []any) (string, []any) {
 // （PG / MySQL 65535、SQLite 32766），超限由数据库报错，框架不做分片。
 func SelectByIds[T any](ctx context.Context, db *DB, ids ...any) ([]T, error) {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return nil, fmt.Errorf("orm: %s 无主键，无法 SelectByIds", meta.table)
+	}
+	if meta.compositePK() {
+		return nil, compositePKNotSupportedErr(meta, "SelectByIds",
+			"请改用 SelectByKeys[T](ctx, db, []any{a, b}, ...)（每个主键是一组按主键列声明顺序排列的值）")
 	}
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("orm: SelectByIds: %w：空 ID 列表", ErrInvalidArgument)
@@ -1526,8 +1587,12 @@ func SelectByIds[T any](ctx context.Context, db *DB, ids ...any) ([]T, error) {
 // 空 ID 列表返回 ErrInvalidArgument（理由同 SelectByIds）。
 func DeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, error) {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return 0, fmt.Errorf("orm: %s 无主键，无法 DeleteByIds", meta.table)
+	}
+	if meta.compositePK() {
+		return 0, compositePKNotSupportedErr(meta, "DeleteByIds",
+			"请改用 DeleteByKeys[T](ctx, db, []any{a, b}, ...)（每个主键是一组按主键列声明顺序排列的值）")
 	}
 	if len(ids) == 0 {
 		return 0, fmt.Errorf("orm: DeleteByIds: %w：空 ID 列表", ErrInvalidArgument)
@@ -1569,8 +1634,12 @@ func DeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, error) 
 // 空 ID 列表返回 ErrInvalidArgument（理由同 SelectByIds）。
 func ForceDeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, error) {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return 0, fmt.Errorf("orm: %s 无主键，无法 ForceDeleteByIds", meta.table)
+	}
+	if meta.compositePK() {
+		return 0, compositePKNotSupportedErr(meta, "ForceDeleteByIds",
+			"请改用 ForceDeleteByKeys[T](ctx, db, []any{a, b}, ...)（每个主键是一组按主键列声明顺序排列的值）")
 	}
 	if len(ids) == 0 {
 		return 0, fmt.Errorf("orm: ForceDeleteByIds: %w：空 ID 列表", ErrInvalidArgument)
@@ -1579,6 +1648,98 @@ func ForceDeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, er
 	inPh, args := idsIN(d, 1, ids)
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
 		quoteTable(meta.finalTable(db.prefix), d), d.QuoteIdent(meta.pk.colName), inPh)
+	res, err := db.execContext(ctx, sqlStr, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ---- 按主键元组批量操作（复合主键的批量形态）----
+//
+// 单列主键模型同样可用（相当于 SelectByIds / DeleteByIds，但主键统一写成元组）：
+// 每个主键是一组按主键列声明顺序排列的值 —— 单列主键 []any{1}，复合主键
+// []any{tenantID, userID}。复合主键的 WHERE 用 OR-of-AND（三方言通用，
+// 不依赖行值 IN 的方言差异）；单列主键仍生成 `"id" IN (...)`。
+
+// SelectByKeys 按主键元组列表批量查询，自动过滤已逻辑删除的行。
+// 返回顺序与 keys 传入顺序无关；空列表或元组长度与主键列数不符返回 ErrInvalidArgument。
+// 复合主键每个元组消耗 len(pks) 个占位符，总占位符数受方言上限约束，框架不做分片。
+func SelectByKeys[T any](ctx context.Context, db *DB, keys ...[]any) ([]T, error) {
+	meta := getMeta[T]()
+	if !meta.hasPK() {
+		return nil, fmt.Errorf("orm: %s 无主键，无法 SelectByKeys", meta.table)
+	}
+	if err := validatePKTuples(meta, "SelectByKeys", keys); err != nil {
+		return nil, err
+	}
+	d := db.dialect
+	w, args := pkTupleWhere(meta, d, keys, 1)
+	sqlStr := fmt.Sprintf("SELECT * FROM %s WHERE %s",
+		quoteTable(meta.finalTable(db.prefix), d), w)
+	if s := logicSuffix(resolveLogic(meta, db), d, false); s != "" {
+		sqlStr += " AND " + s
+	}
+	rows, err := db.queryContext(ctx, sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanRows[T](rows)
+}
+
+// DeleteByKeys 按主键元组列表批量删除：模型存在生效的逻辑删除列时走逻辑删除
+// （只更新逻辑列，已删除行不受影响），否则物理删除。返回受影响行数。
+// 空列表 / 元组长度不符返回 ErrInvalidArgument。
+func DeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64, error) {
+	meta := getMeta[T]()
+	if !meta.hasPK() {
+		return 0, fmt.Errorf("orm: %s 无主键，无法 DeleteByKeys", meta.table)
+	}
+	if err := validatePKTuples(meta, "DeleteByKeys", keys); err != nil {
+		return 0, err
+	}
+	d := db.dialect
+	if li := resolveLogic(meta, db); li != nil {
+		// 同 DeleteByIds：SET 的删除值占 Placeholder(1)，主键条件占位符从 2 起。
+		w, keyArgs := pkTupleWhere(meta, d, keys, 2)
+		sqlStr := fmt.Sprintf("UPDATE %s SET %s = %s WHERE %s",
+			quoteTable(meta.finalTable(db.prefix), d),
+			d.QuoteIdent(li.col), d.Placeholder(1), w)
+		args := make([]any, 0, len(keyArgs)+1)
+		args = append(args, li.deletedValue())
+		args = append(args, keyArgs...)
+		if s := logicSuffix(li, d, false); s != "" {
+			sqlStr += " AND " + s
+		}
+		res, err := db.execContext(ctx, sqlStr, args...)
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
+	}
+	w, args := pkTupleWhere(meta, d, keys, 1)
+	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s", quoteTable(meta.finalTable(db.prefix), d), w)
+	res, err := db.execContext(ctx, sqlStr, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ForceDeleteByKeys 无视逻辑删除列，按主键元组列表物理删除。
+// 空列表 / 元组长度不符返回 ErrInvalidArgument。
+func ForceDeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64, error) {
+	meta := getMeta[T]()
+	if !meta.hasPK() {
+		return 0, fmt.Errorf("orm: %s 无主键，无法 ForceDeleteByKeys", meta.table)
+	}
+	if err := validatePKTuples(meta, "ForceDeleteByKeys", keys); err != nil {
+		return 0, err
+	}
+	d := db.dialect
+	w, args := pkTupleWhere(meta, d, keys, 1)
+	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s", quoteTable(meta.finalTable(db.prefix), d), w)
 	res, err := db.execContext(ctx, sqlStr, args...)
 	if err != nil {
 		return 0, err
@@ -1616,19 +1777,29 @@ func ForceDeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, er
 //	})
 func UpdateByIds[T any](ctx context.Context, db *DB, entities []T, opts ...WriteOption) error {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return fmt.Errorf("orm: %s 无主键，无法 UpdateByIds", meta.table)
 	}
 	for i := range entities {
-		pk := reflect.ValueOf(&entities[i]).Elem().FieldByIndex(meta.pk.idx)
-		if pk.IsZero() {
-			return fmt.Errorf("orm: UpdateByIds 第 %d 行主键为 %q 的零值：批量更新不做插入，"+
+		ev := reflect.ValueOf(&entities[i]).Elem()
+		if zero := pkZeroCols(meta, ev); len(zero) > 0 {
+			if len(meta.pks) == 1 {
+				return fmt.Errorf("orm: UpdateByIds 第 %d 行主键为 %q 的零值：批量更新不做插入，"+
+					"主键为空通常是实体组装出错；要插入请用 Insert / BatchInsert，要 upsert 请用 Upsert",
+					i, zero[0])
+			}
+			return fmt.Errorf("orm: UpdateByIds 第 %d 行复合主键 (%s) 的列 %s 为零值：批量更新不做插入，"+
 				"主键为空通常是实体组装出错；要插入请用 Insert / BatchInsert，要 upsert 请用 Upsert",
-				i, meta.pk.colName)
+				i, strings.Join(meta.pkColNames(), ", "), strings.Join(zero, ", "))
 		}
 		if err := UpdateById(ctx, db, &entities[i], opts...); err != nil {
-			return fmt.Errorf("orm: UpdateByIds 第 %d 行（%s = %v）更新失败：%w",
-				i, meta.pk.colName, pk.Interface(), err)
+			if len(meta.pks) == 1 {
+				f := meta.pks[0]
+				return fmt.Errorf("orm: UpdateByIds 第 %d 行（%s = %v）更新失败：%w",
+					i, f.colName, ev.FieldByIndex(f.idx).Interface(), err)
+			}
+			return fmt.Errorf("orm: UpdateByIds 第 %d 行（%s）更新失败：%w",
+				i, pkValuesDisplay(meta, ev), err)
 		}
 	}
 	return nil
@@ -1642,8 +1813,12 @@ func UpdateByIds[T any](ctx context.Context, db *DB, entities []T, opts ...Write
 // 成立的条件（那是「不报错但做错事」）。空 ID 列表 / 空 sets 均报错。
 func UpdateByIdsSets[T any](ctx context.Context, db *DB, ids []any, sets map[string]any) (int64, error) {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return 0, fmt.Errorf("orm: %s 无主键，无法 UpdateByIdsSets", meta.table)
+	}
+	if meta.compositePK() {
+		return 0, compositePKNotSupportedErr(meta, "UpdateByIdsSets",
+			"请改用 UpdateByKeysSets[T](ctx, db, [][]any{{a, b}, ...}, sets) 按主键元组列表更新")
 	}
 	if len(ids) == 0 {
 		return 0, fmt.Errorf("orm: UpdateByIdsSets: %w：空 ID 列表", ErrInvalidArgument)
@@ -1695,6 +1870,68 @@ func UpdateByIdsSets[T any](ctx context.Context, db *DB, ids []any, sets map[str
 	return res.RowsAffected()
 }
 
+// UpdateByKeysSets 按主键元组列表更新 sets 指定的字段（UpdateByKeySets 的批量形态）。
+// 自动跳过已逻辑删除的行，返回受影响行数。
+//
+// 与 UpdateByIdsSets 一样不支持乐观锁：sets 含版本列时直接报错（多目标行版本各异，
+// 无法用单个「WHERE version = 旧值」表达）。空 keys / 空 sets / 元组长度不符均报错。
+// WHERE 用 OR-of-AND（复合主键）或 IN（单列主键）。
+func UpdateByKeysSets[T any](ctx context.Context, db *DB, keys [][]any, sets map[string]any) (int64, error) {
+	meta := getMeta[T]()
+	if !meta.hasPK() {
+		return 0, fmt.Errorf("orm: %s 无主键，无法 UpdateByKeysSets", meta.table)
+	}
+	if err := validatePKTuples(meta, "UpdateByKeysSets", keys); err != nil {
+		return 0, err
+	}
+	if len(sets) == 0 {
+		return 0, fmt.Errorf("orm: UpdateByKeysSets 至少需要一个字段")
+	}
+	if err := checkSetCols(meta, sets); err != nil {
+		return 0, err
+	}
+	d := db.dialect
+	if vi := resolveVersion(meta, db); vi != nil {
+		if _, ok := sets[vi.colName]; ok {
+			return 0, fmt.Errorf("orm: UpdateByKeysSets 的 sets 不应包含乐观锁版本列 %q：批量行版本各异，无法做单版本冲突检测", vi.colName)
+		}
+	}
+	phIdx := 0
+	nextPh := func() string { phIdx++; return d.Placeholder(phIdx) }
+	// 与 UpdateByIdsSets 同理：按列名排序保证同一份 sets 生成恒定的 SQL 文本。
+	cols := make([]string, 0, len(sets))
+	for col := range sets {
+		cols = append(cols, col)
+	}
+	sort.Strings(cols)
+	setParts := make([]string, 0, len(cols))
+	args := make([]any, 0, len(cols)+len(keys)*len(meta.pks))
+	for _, col := range cols {
+		bv, err := bindVal(meta, col, sets[col])
+		if err != nil {
+			return 0, fmt.Errorf("orm: 列 %q 绑定失败：%w", col, err)
+		}
+		args = append(args, bv)
+		ph := nextPh()
+		if fi := fieldInfoForCol(meta, col); fi != nil && fi.vector {
+			ph = d.VectorBind(ph)
+		}
+		setParts = append(setParts, fmt.Sprintf("%s = %s", d.QuoteIdent(col), ph))
+	}
+	w, keyArgs := pkTupleWhere(meta, d, keys, phIdx+1)
+	args = append(args, keyArgs...)
+	sqlStr := fmt.Sprintf("UPDATE %s SET %s WHERE %s",
+		quoteTable(meta.finalTable(db.prefix), d), strings.Join(setParts, ", "), w)
+	if s := logicSuffix(resolveLogic(meta, db), d, false); s != "" {
+		sqlStr += " AND " + s
+	}
+	res, err := db.execContext(ctx, sqlStr, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // Save 按主键判断插入或更新的「直觉版」保存入口：
 //   - 主键为零值（含 nil 指针）→ Insert，自增主键照常回填；
 //   - 主键非零 → 按 UpdateById 的口径全列更新，命中 0 行返回错误 —— 不静默、
@@ -1712,14 +1949,16 @@ func UpdateByIdsSets[T any](ctx context.Context, db *DB, ids []any, sets map[str
 // 注意非零主键的更新会写入全部可写列（未赋值字段写回零值），与 UpdateById 一致。
 func Save[T any](ctx context.Context, db *DB, entity *T, opts ...WriteOption) error {
 	meta := getMeta[T]()
-	if meta.pk == nil {
+	if !meta.hasPK() {
 		return fmt.Errorf("orm: %s 无主键，无法 Save（无法判断插入还是更新）", meta.table)
 	}
 	if entity == nil {
 		return fmt.Errorf("orm: Save: %w：entity 为 nil", ErrInvalidArgument)
 	}
 	ev := reflect.ValueOf(entity).Elem()
-	if ev.FieldByIndex(meta.pk.idx).IsZero() {
+	// 全部主键列都为零值 → Insert；否则按完整主键更新。复合主键不做「部分主键也算
+	// 已存在」的猜测：任一主键列为空时更新必然命中 0 行，由 ErrNotFound 显式暴露。
+	if pkAllZero(meta, ev) {
 		return Insert[T](ctx, db, entity, opts...)
 	}
 	n, err := updateByIdImpl[T](ctx, db, entity, opts...)
@@ -1728,16 +1967,16 @@ func Save[T any](ctx context.Context, db *DB, entity *T, opts ...WriteOption) er
 		// 「记录不存在」与「版本被别人改过」（两者的 WHERE 都命中 0 行）。这里补上
 		// 三种可能，避免调用方把它当成纯粹的并发冲突去无脑重试。
 		if errors.Is(err, ErrOptimisticLock) {
-			return fmt.Errorf("orm: Save 更新命中 0 行（主键 %s = %v）：记录不存在 / 已被逻辑删除 / "+
+			return fmt.Errorf("orm: Save 更新命中 0 行（主键 %s）：记录不存在 / 已被逻辑删除 / "+
 				"版本冲突三者之一 —— 该模型带乐观锁版本列，单凭影响行数无法区分；"+
 				"需要确认是哪种，请先 SelectById 再决定是否重试：%w",
-				meta.pk.colName, ev.FieldByIndex(meta.pk.idx).Interface(), err)
+				pkValuesDisplay(meta, ev), err)
 		}
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("orm: Save 更新命中 0 行（主键 %s = %v 的记录不存在或已被删除）: %w",
-			meta.pk.colName, ev.FieldByIndex(meta.pk.idx).Interface(), ErrNotFound)
+		return fmt.Errorf("orm: Save 更新命中 0 行（主键 %s 的记录不存在或已被删除）: %w",
+			pkValuesDisplay(meta, ev), ErrNotFound)
 	}
 	return nil
 }

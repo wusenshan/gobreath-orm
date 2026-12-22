@@ -79,7 +79,7 @@ Honest version, because the choice matters more than the feature list.
 | Code generation | **optional** | not needed | **required** (schema DSL) | **required** | not needed |
 | Vector search built in | ✅ `NearestBy` / `WithinDistance` | ❌ raw SQL | ❌ raw SQL / community ext | ❌ you write it | ❌ (it *is* the driver type) |
 | Schema definition | struct tags | struct tags | Go schema DSL | SQL DDL | — |
-| Migrations | `AutoMigrate` (create + add column) | `AutoMigrate` | Atlas integration | external tool | — |
+| Migrations | `AutoMigrate` + `PlanMigrate`/`ApplyMigrate` + versioned `Migrate` | `AutoMigrate` | Atlas integration | external tool | — |
 | Query style | chainable, lambda conditions | chainable, string conditions | fluent generated | you write SQL | — |
 | Maturity | v0.1.x, young | very mature | mature | mature | mature |
 
@@ -224,10 +224,11 @@ Both are assertable in unit tests and reviewable by a DBA.
 </details>
 
 <details>
-<summary><b>JOIN, Upsert, partial update, optimistic lock</b></summary>
+<summary><b>JOIN, Upsert, composite keys, partial update, optimistic lock</b></summary>
 
 - `Join / LeftJoin / RightJoin` (+ `As` aliases), table names whitelisted, `u.name` projection.
-- `Upsert / BatchUpsert` — `ON CONFLICT ... DO UPDATE` on Postgres/SQLite, `ON DUPLICATE KEY UPDATE` on MySQL.
+- `Upsert / BatchUpsert` — `ON CONFLICT ... DO UPDATE` on Postgres/SQLite, `ON DUPLICATE KEY UPDATE` on MySQL; the conflict key defaults to all primary-key columns.
+- Composite primary keys via multiple `,pk` columns: `SelectById` / `DeleteById` take one variadic value per key column, `SelectByKeys / DeleteByKeys / UpdateByKeySets / UpdateByKeysSets` work on key tuples.
 - `Query.Set(col, val)` / `UpdatePartial` / `UpdateByIdSets` with `map[string]any` — never a full-table update.
 - `db:"version,version"` → `WHERE version = ? ... SET version = version + 1`, conflict returns `ErrOptimisticLock`.
 </details>
@@ -258,12 +259,17 @@ is exactly what was deleted. Guards (zero PK, no WHERE, LIMIT/OFFSET) fail befor
 </details>
 
 <details>
-<summary><b>JSON columns, AutoMigrate, Preload, Distinct, raw SQL</b></summary>
+<summary><b>JSON columns, migrations, Preload, Distinct, raw SQL</b></summary>
 
 - `db:"meta,json"` — maps a struct/map field to a JSON column, with path queries and
   `JSON_CONTAINS` / `@>` containment across all three dialects.
 - `db.AutoMigrate(ctx, &User{}, &Order{})` — idempotent create-table, missing-column `ADD COLUMN`,
   and secondary indexes; `vector(N)` / `json` / `unique` / `index` tags are understood.
+- `orm.PlanMigrate` / `orm.ApplyMigrate` — reviewable migration plan (`[]SchemaOp` with the SQL it
+  will run) for column type changes, renames (`MigrateOptions.Renames`), drops and adds; destructive
+  ops are blocked unless `AllowDestructive` is set; SQLite handles type changes/drops via table rebuild.
+- `orm.Migrate` / `orm.AppliedMigrations` — versioned migrations (`Up` SQL + optional `UpFunc`), one
+  transaction per version, applied versions skipped, history in `orm_schema_migrations`.
 - `orm.Preload(ctx, db, &users, "Articles")` — has_many / has_one / belongs_to in batched queries (no N+1).
 - `Distinct()`, and raw escape hatches `RawQuery / RawOne / RawExec` with struct scanning
   (DTOs allowed, no table mapping required).
@@ -308,8 +314,12 @@ Being explicit is cheaper than you finding out at 2am:
 - **MySQL vector search requires HeatWave on OCI or MySQL AI** (see the caveat above).
 - **No association cascade writes.** `Preload` reads relations; it does not create/update/delete
   children for you the way GORM's `Association` does.
-- **No migration diffing.** `AutoMigrate` creates tables and adds missing columns; it never drops
-  or alters existing ones.
+- **Migrations stay explicit about destructive changes.** `AutoMigrate` only creates tables, adds
+  missing columns and indexes. Type changes, renames and drops go through `PlanMigrate` /
+  `ApplyMigrate` and require setting `AllowDestructive` once a plan includes them; `Migrate` runs
+  versioned scripts without locking, so use a single runner (or an external lock) with several
+  instances. MySQL DDL commits implicitly, so a failed migration containing DDL may leave partial
+  changes there.
 - **Small ecosystem.** Fewer blog posts, fewer Stack Overflow answers. Issues on this repo are the
   fastest path.
 

@@ -49,6 +49,12 @@ type modelMeta struct {
 	explicitTable bool // true 表示表名来自 TableName() 显式指定，前缀不再叠加
 	fields        []fieldInfo
 	columns       []string // 所有非忽略列
+	// pks 是全部主键列（按声明顺序）。单列主键 len==1，复合主键 len>1，无主键 len==0。
+	// 按主键操作的代码必须走 pks，不能假设只有一列。
+	pks []*fieldInfo
+	// pk 只在**单列主键**时指向该字段；复合主键时故意为 nil —— 防止旧代码
+	// 「拿 meta.pk 当唯一主键」静默只取其中一列（WHERE 少条件会命中并改写多行）。
+	// 自增回填路径只认单列自增主键（meta.pk != nil && meta.pk.autoInc）。
 	pk            *fieldInfo
 	logicCol      *fieldInfo // 逻辑删除列（db tag 含 ",logic" 时非空）
 	logicIsTime   bool       // true 表示逻辑列是 time.Time/*time.Time，未删除判定为 IS NULL；否则 = 0
@@ -151,7 +157,7 @@ func parseMeta(typ reflect.Type) *modelMeta {
 	}
 	// tag 修饰符决定生成什么样的 SQL，此前却没有任何一处校验字段类型 ——
 	// 「修饰符打在类型不支持的字段上」一律表现为静默做错事（详见函数注释）。
-	// 与 compositePKPanic / validateDbTag 同一口径：这是模型定义错误，解析期硬失败。
+	// 与 compositePKAutoIncPanic / validateDbTag 同一口径：这是模型定义错误，解析期硬失败。
 	validateFieldModifiers(typ, m.fields)
 	// 未显式声明主键时，沿用「字段名 ID / Id」的约定推断。
 	if len(pkIdxs) == 0 {
@@ -163,15 +169,28 @@ func parseMeta(typ reflect.Type) *modelMeta {
 			}
 		}
 	}
-	if len(pkIdxs) > 1 {
-		cols := make([]string, 0, len(pkIdxs))
+	if len(pkIdxs) > 0 {
+		m.pks = make([]*fieldInfo, 0, len(pkIdxs))
 		for _, i := range pkIdxs {
-			cols = append(cols, m.fields[i].colName)
+			m.pks = append(m.pks, &m.fields[i])
 		}
-		panic(compositePKPanic(typ, cols))
 	}
 	if len(pkIdxs) == 1 {
-		m.pk = &m.fields[pkIdxs[0]]
+		m.pk = m.pks[0]
+	}
+	// 复合主键不能含自增列：三方言都不支持「自增列作为复合主键成员」的通用语义
+	// （SQLite 只允许单列 INTEGER PRIMARY KEY AUTOINCREMENT、自增回填也只对单列有意义）。
+	// 其余复合主键形态（普通列组合）完全支持。
+	if len(pkIdxs) > 1 {
+		var autoCols []string
+		for _, i := range pkIdxs {
+			if m.fields[i].autoInc {
+				autoCols = append(autoCols, m.fields[i].colName)
+			}
+		}
+		if len(autoCols) > 0 {
+			panic(compositePKAutoIncPanic(typ, m.pkColNames(), autoCols))
+		}
 	}
 	if logicIdx >= 0 {
 		m.logicCol = &m.fields[logicIdx]
@@ -336,23 +355,22 @@ func validateDbTag(raw, typeName, fieldName string) {
 		typeName, fieldName))
 }
 
-// compositePKPanic 在模型声明了多个主键列时构造 panic 值。
+// compositePKAutoIncPanic 在复合主键里混入自增列时构造 panic 值。
 //
-// 复合主键尚未支持 —— 而在加上这道闸门之前，parseMeta 会让「最后一个 ,pk 列」静默胜出：
-// 多主键模型能正常构造，但主键只认最后一列，于是 DeleteById / UpdateById / Upsert 生成的
-// WHERE 少了一半条件，**可能命中并改写多行**；AutoMigrate 还会产出两个内联 PRIMARY KEY
-// 的非法 DDL（MySQL 1068 / PG "multiple primary keys"）。「静默做错事」比直接失败危险得多，
-// 因此在这里硬失败，把问题暴露在启动第一时间。
-//
-// 需要复合主键时，请先用显式条件（Eq / In / Where）代替按主键操作。
-func compositePKPanic(typ reflect.Type, cols []string) error {
+// 自增列做复合主键成员在三方言里没有通用语义：SQLite 只允许单列
+// INTEGER PRIMARY KEY AUTOINCREMENT；MySQL 要求自增列是某个索引的首列；
+// 而框架的主键回填（Insert / Upsert 后回写 LastInsertId / RETURNING）本身
+// 只针对单列自增主键设计。这类模型此前会被当成「多主键不支持」直接拦下，
+// 现在复合主键已支持，但仍要拦下这一种组合 —— 否则建表会静默降级或直接报数据库错。
+func compositePKAutoIncPanic(typ reflect.Type, cols, autoCols []string) error {
 	name := typ.Name()
 	if name == "" {
 		name = typ.String() // 匿名结构体没有 Name()
 	}
-	return fmt.Errorf("orm: 结构体 %s 声明了 %d 个主键列（%s），但复合主键尚未支持；"+
-		"请只保留一个 ,pk 列，或改用显式条件（Eq / In）代替按主键操作",
-		name, len(cols), strings.Join(cols, ", "))
+	return fmt.Errorf("orm: 结构体 %s 的复合主键（%s）包含自增列 %q：复合主键不支持 autoincrement "+
+		"（SQLite 只允许单列 INTEGER PRIMARY KEY AUTOINCREMENT，自增回填也只针对单列主键）；"+
+		"请去掉该列的 ,autoincrement（主键值由调用方赋值），或改为单列自增主键",
+		name, strings.Join(cols, ", "), strings.Join(autoCols, ", "))
 }
 
 // validateFieldModifiers 校验 tag 修饰符与字段的 Go 类型是否配套。
@@ -528,6 +546,21 @@ func applyPrefix(name, prefix string, explicit bool) string {
 // finalTable 结合 DB 前缀得到最终物理表名。
 func (m *modelMeta) finalTable(prefix string) string {
 	return applyPrefix(m.table, prefix, m.explicitTable)
+}
+
+// hasPK 模型是否声明了主键（单列或复合）。
+func (m *modelMeta) hasPK() bool { return len(m.pks) > 0 }
+
+// compositePK 是否复合主键（多于一个主键列）。
+func (m *modelMeta) compositePK() bool { return len(m.pks) > 1 }
+
+// pkColNames 按声明顺序返回全部主键列名（副本，调用方可随意修改）。
+func (m *modelMeta) pkColNames() []string {
+	out := make([]string, len(m.pks))
+	for i, f := range m.pks {
+		out[i] = f.colName
+	}
+	return out
 }
 
 func plural(s string) string {
