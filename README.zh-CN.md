@@ -1589,6 +1589,7 @@ ops, err = orm.ApplyMigrate(ctx, db, orm.MigrateOptions{
 - **重命名幂等**：`ColumnRename.Table` 是含前缀的物理表名（大小写不敏感）；表不存在、或目标列已在库中（重命名已应用）时自动跳过，同一份 opts 可在每次启动反复调用。
 - **方言差异**：PG `ALTER TABLE ... RENAME COLUMN` / `ALTER COLUMN ... TYPE ... USING col::T`；MySQL `RENAME COLUMN` / `MODIFY COLUMN`（保留可空性、默认值、自增、排序规则与 `ON UPDATE`）；SQLite 没有 `ALTER COLUMN`，删列与改类型合并为一条 `rebuild_table`（建临时表 → 复制数据 → 删旧表 → 改名 → 重建模型声明的索引，新增列取默认值或 NULL）。
 - **边界**：索引只增不删（与 AutoMigrate 同口径）；重命名后旧索引名不会自动跟随；PG / SQLite 失败整体回滚，MySQL 的 DDL 隐式提交（失败后需人工核对）；自定义方言未实现 `DialectKinder` 时返回包装 `ErrNotSupported` 的错误。
+- **pgx 驱动的预编译语句缓存**：表结构变更（`ApplyMigrate` / 原生 DDL）后，同一连接池上已缓存过的同一条 `SELECT *` 首次执行会报 `cached plan must not change result type`（pgx 借此把失效语句移出缓存），重试一次即成功；不想处理可在 DSN 加 `default_query_exec_mode=exec`，或迁移后重建连接池。`lib/pq` 无此缓存。
 
 ### 版本化迁移（Migrate / AppliedMigrations）
 

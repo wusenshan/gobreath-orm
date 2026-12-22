@@ -1414,6 +1414,7 @@ ops, err = orm.ApplyMigrate(ctx, db, orm.MigrateOptions{
 - **Idempotent renames**: `ColumnRename.Table` is the physical table name including prefix (case-insensitive); skipped when the table does not exist or when the target column already exists (the rename was applied), so the same opts can be reused on every start.
 - **Dialect differences**: PG `ALTER TABLE ... RENAME COLUMN` / `ALTER COLUMN ... TYPE ... USING col::T`; MySQL `RENAME COLUMN` / `MODIFY COLUMN` (preserving nullability, default, auto-increment, collation and `ON UPDATE`); SQLite has no `ALTER COLUMN`, so drops and type changes collapse into one `rebuild_table` (create temp table → copy rows → drop old → rename → recreate model-declared indexes; new columns take their default or NULL).
 - **Boundaries**: indexes are add-only (same policy as AutoMigrate); old index names do not follow a renamed column; PG / SQLite roll back as a whole on failure, while MySQL DDL commits implicitly (inspect manually after a failure); a custom dialect without `DialectKinder` returns an error wrapping `ErrNotSupported`.
+- **pgx prepared-statement cache**: after a schema change (`ApplyMigrate` or raw DDL), the first execution of the same cached `SELECT *` on the same pool fails with `cached plan must not change result type` (pgx uses that error to evict the stale statement); a single retry succeeds. To avoid it entirely, add `default_query_exec_mode=exec` to the DSN or rebuild the pool after migrating. `lib/pq` has no such cache.
 
 ### Versioned migrations (Migrate / AppliedMigrations)
 

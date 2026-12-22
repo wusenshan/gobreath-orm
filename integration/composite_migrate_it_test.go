@@ -271,6 +271,11 @@ func TestPlanApplyMigrateRealDB(t *testing.T) {
 
 		// 数据保留：存量行仍在，改名/改类型/新增列读回正确
 		rows, err := orm.SelectList(ctx, db, orm.NewQuery[itPlanV2]())
+		if err != nil && strings.Contains(err.Error(), "cached plan must not change result type") {
+			// pgx 在连接级缓存预编译语句：表结构变更后同一条 SELECT * 的首次执行必然报此错
+			// （pgx 借此把失效语句移出缓存），重试一次即重新 Prepare；lib/pq 无此缓存。
+			rows, err = orm.SelectList(ctx, db, orm.NewQuery[itPlanV2]())
+		}
 		if err != nil {
 			t.Fatalf("[%s] 迁移后按 V2 查询失败: %v", b.name, err)
 		}
@@ -347,7 +352,11 @@ func TestVersionedMigrateRealDB(t *testing.T) {
 		} else {
 			addEmailSQL = `ALTER TABLE "it_ver_users" ADD COLUMN "email" TEXT`
 		}
-		backfillSQL := "UPDATE it_ver_users SET email = " + placeholderOf(b) + "1"
+		ph := "?"
+		if b.dialect == orm.PG {
+			ph = "$1"
+		}
+		backfillSQL := "UPDATE it_ver_users SET email = " + ph
 
 		calls := 0
 		migrations := []orm.Migration{
