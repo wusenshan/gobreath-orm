@@ -30,13 +30,14 @@
 - 🔒 **原生事务**：`db.Transaction(ctx, func(tx *orm.DB) error)`。
 - 📦 **JSON 字段**：`db:"meta,json"` 即可把结构体字段（map / struct）自动与 JSON 列互转；支持按路径查询与 `JSON_CONTAINS / @>` 包含查询，三方言全适配。
 - 🛡 **三层防注入**：值参数化绑定 + 列名仅取自结构体 tag 白名单 + 表名白名单校验与引号转义。
-- ⚡ **原生 SQL 出口**：`RawQuery / RawOne / RawExec` 执行任意 SQL 并自动扫描结果，支持字段别名与非表 DTO 接收（对标 MP 交给 XML 的复杂查询）。
+- ⚡ **原生 SQL 出口**：`RawQuery / RawOne / RawExec / RawIter` 执行任意 SQL 并自动扫描结果，支持字段别名、非表 DTO、`map[string]any` 与标量；切片参数自动展开 `IN (?)` → `IN (?, ?, ...)`（PG `$n` 自动重编号），`RawIter` 提供流式游标（对标 MP 交给 XML 的复杂查询）。
 - ⚙️ **结构体配置**：`orm.Open(orm.Config{...})` 具名传参一次配齐驱动 / 前缀 / 日志 / 连接池，也兼容 `Open(driver, dsn)` 旧写法。
 - 🔗 **联表查询（JOIN）**：`Join / LeftJoin / RightJoin`（+ `As` 别名变体）+ 主表 `Alias()`，表名白名单校验，ON 条件原文拼接；`Select` 支持 `u.name` 带别名列。
 - 🔁 **Upsert（插入或更新）**：`Upsert / BatchUpsert`，方言分发——Postgres / SQLite 走 `ON CONFLICT ... DO UPDATE`，MySQL 走 `ON DUPLICATE KEY UPDATE`；冲突键默认主键，可覆盖；自增主键自动回填（PG/SQLite 用 `RETURNING`，MySQL 用 `LAST_INSERT_ID(id)`；批量 `BatchUpsert` 同样回填——PG/SQLite 多行 `RETURNING` 按行序回写，MySQL 需要回填时整批退化为逐行 Upsert）。
 - 🎯 **部分更新（多字段 / map）**：`Query.Set(col, val)` 链式 + `UpdateSets`，或 `UpdatePartial / UpdateByIdSets` 以 `map[string]any` 指定字段；强制带 WHERE，禁止全表更新。
 - 🔐 **乐观锁**：`db:"version,version"`（或 `Config.OptimisticField` 约定）标记版本列；`UpdateById / UpdateByIdSets` 自动 `WHERE version = ?` 并 `SET version = version + 1`，冲突时返回 `ErrOptimisticLock`。
 - 🪝 **SQL 生命周期钩子（Hook）**：`Config.Hooks` 或 `db.WithHooks(...)` 注册实现 `Hook` 接口的对象；每次 `exec` / `query` 的 before / after 阶段都会触发 `On(HookEvent)`，可零侵入地做审计、限流、链路追踪。未配置则不触发、零开销。
+- 🪝 **实体级生命周期钩子**：在模型上按需实现 `BeforeCreate / AfterCreate / BeforeUpdate / AfterUpdate / BeforeDelete / AfterDelete`，无需注册；`Before*` 可加工字段并中止操作，`After*` 在主键 / 版本回填后执行。与 SQL 级 `Hook` 互补。
 - 🌐 **读写分离 / 多数据源**：`Config.ReadWrite`（或等价的 `Config.MultiSource`）声明主库 + 只读副本；框架按 SQL 前缀自动把写操作路由主库、读操作 round-robin 到副本，事务内自动回落主库；**`SELECT ... FOR UPDATE` / `FOR SHARE` 等悲观锁读也会识别并路由主库**，避免锁落在只读副本上失效。*`*readWriteRouter` 内部加锁，并发安全。
 - 🗃 **AutoMigrate（数据库迁移）**：`db.AutoMigrate(ctx, &User{}, &Order{})` 幂等建表（`CREATE TABLE IF NOT EXISTS`）+ **补齐已有表缺失的列**（`ALTER TABLE ADD COLUMN`，只增不减）+ 二级索引（PG/SQLite 用 `CREATE INDEX IF NOT EXISTS`；MySQL 不支持该子句，改由忽略「索引已存在」错误保证幂等），三方言自动生成 DDL；自动识别 `,vector(N)`（PG `vector(N)` / MySQL `VECTOR(N)` / SQLite `TEXT`）与 `,json`（PG `JSONB` / MySQL `JSON` / SQLite `TEXT`）、单列 `,unique` / `,index` 与**复合唯一/复合索引** `,unique:列A+列B` / `,index:列A+列B`；可选 `Config.StrictTypeCheck` 对已有列做**类型漂移检测**（不一致显式报错，默认关闭）；无需引入迁移工具即可让表结构与结构体对齐。
 - 🔗 **关联预加载（Preload）**：`orm.Preload(ctx, db, &users, "Articles")` 一次性批量加载 **has_many / has_one / belongs_to** 关联，避免 N+1 查询；默认外键约定 `<类型名>_id`（如 `User` → `user_id`），可用 `orm:"has_many;fk:user_id"` / `orm:"belongs_to;fk:xxx"` 覆盖；软删除过滤对子查询同样生效。
@@ -997,19 +998,65 @@ orm.NewQuery[User]().Eq(statusCol, 1).Last("/*+ MAX_EXECUTION_TIME(1000) */")
 
 ## 原生 SQL（Raw SQL）
 
-单表构造器覆盖不到的场景（JOIN、子查询、报表、方言专属语法）交给 `RawQuery / RawOne / RawExec`——对标 MyBatis-Plus 把复杂 SQL 交给 XML 的那部分。参数只走占位符绑定，SQL 日志 / 慢查询与普通 CRUD 走同一管线；传入事务内的 `*DB` 即在事务中执行。
+单表构造器覆盖不到的场景（JOIN、子查询、报表、方言专属语法）交给 `RawQuery / RawOne / RawExec / RawIter`——对标 MyBatis-Plus 把复杂 SQL 交给 XML 的那部分。参数只走占位符绑定，SQL 日志 / 慢查询与普通 CRUD 走同一管线；传入事务内的 `*DB` 即在事务中执行。
 
 ```go
 // 多行：JOIN / 子查询随便写，结果自动扫描进 []T
 users, err := orm.RawQuery[User](ctx, db,
     "SELECT * FROM users WHERE age > ? AND status = ?", 18, 1)
 
+// 切片参数自动展开：IN (?) → IN (?, ?, ...)（PG 的 $n 自动重编号）
+users, err := orm.RawQuery[User](ctx, db,
+    "SELECT * FROM users WHERE id IN (?) AND status = ?", []int64{7, 9}, 1)
+
 // 增删改 / DDL
-res, err := orm.RawExec(ctx, db, "UPDATE users SET status = ? WHERE id IN (?, ?)", 1, 7, 9)
+res, err := orm.RawExec(ctx, db, "UPDATE users SET status = ? WHERE id IN (?)", 1, []int64{7, 9})
 
 // 命名参数：database/sql 原生支持，直接用
 u, err := orm.RawOne[User](ctx, db, "SELECT * FROM users WHERE id = :id", sql.Named("id", 7))
 ```
+
+### 切片参数批量展开（`IN (?)`）
+
+四个入口（`RawQuery / RawOne / RawExec / RawIter`）共用同一套展开规则：
+
+- **只在实际传入切片时解析 SQL**：没有切片参数时原样透传（零解析开销，已有调用方行为不变）。
+- **占位符风格**：`?`（MySQL / SQLite）按出现顺序消耗参数；`$n`（PG）按首次出现顺序重编号，支持乱序与重复引用（`$1 ... $1` 复用同一组编号）。
+- **词法感知**：字符串字面量、引号标识符、注释、PG `dollar-quoted` / `E'...'` 里的 `?` / `$1` 不会被误展开（按方言规则处理 MySQL 反斜杠转义与 `#` 注释、SQLite `[col]` 标识符、PG 嵌套块注释）。
+- **不当作切片**：`[]byte`（及任意元素为 `uint8` 的切片/数组）与实现 `driver.Valuer` 的类型按标量原样绑定；`?NNN`（SQLite 编号占位符）与展开混用返回 `ErrNotSupported`。
+- **空切片 = 空集合**：仅允许出现在 `IN` 列表位置（`IN (?)` / `IN ?` 及 `NOT IN` 变体），展开时把整个谓词改写为 `IN (NULL) IS TRUE`（正）或 `IN (NULL) IS NOT FALSE`（`NOT IN`，连同 `NOT` 一起替换）—— IN 恒假、NOT IN 恒真，且不依赖列类型（三方言实测通过）。空切片出现在其它位置（如 `SELECT ?`）或混在 `IN (?, ?)` 中返回 `ErrInvalidArgument`，不会拼出坏 SQL。
+- **错误显式**：占位符数量与参数个数不一致、`$n` 越界 / 未被引用、展开后编号冲突等都返回包装 `ErrInvalidArgument` 的错误。
+
+### `map[string]any` 结果集
+
+`T` 为 `map[string]any` 时按「列名 → 值」逐行返回，适合列集合动态的报表 / 探索式查询：
+
+```go
+rows, err := orm.RawQuery[map[string]any](ctx, db,
+    "SELECT id, name, meta FROM users WHERE city IN (?)", []string{"bj", "sh"})
+// rows[0]["name"] 的类型一定是 string（PG pgx 的 string 与 lib/pq 的 []byte 已统一归一化）
+```
+
+- **`[]byte` 统一转 `string`**：抹平 PG pgx 与 lib/pq 的驱动形态差异，跨驱动得到一致的值类型；
+- **NULL 为 `nil`**；其它驱动值保持 `database/sql` 原样；
+- **结果集重名列直接报错**（同名键会互相覆盖，不静默丢数据）；
+- 只支持 `map[string]any` 这一种 map 类型，其它 map 类型在触库前返回 `ErrInvalidArgument`。
+
+### 流式游标 `RawIter`
+
+大结果集 / 导出 / ETL 场景用 `RawIter` 逐行消费，不把全量行拉进内存：
+
+```go
+for u, err := range orm.RawIter[User](ctx, db,
+    "SELECT * FROM users WHERE id IN (?) ORDER BY id", ids) {
+    if err != nil {
+        return err
+    }
+    process(u)
+}
+```
+
+语义与 `QueryIter` 对齐：扫描规则与 `RawQuery` 完全一致（表结构体 / DTO / `map[string]any` / 标量），同样支持切片展开；出错时产出一次 `(nil, err)` 后终止，空结果集零行零错，提前 `break` / `return` 立即关闭游标归还连接（游标占用连接的代价与隔离级别说明见 `QueryIter`）。
 
 ### 字段别名与 DTO（非表结构体）接收结果
 
@@ -1032,13 +1079,14 @@ vos, err := orm.RawQuery[UserDeptVO](ctx, db, `
 - **列名精确匹配**：优先 `db` tag，无 tag 时用字段名的 snake_case；SQL 里 `AS` 别名即返回列名，按 snake_case 起名即可命中字段。
 - **未匹配的列直接忽略**：`SELECT u.*` 带出的多余列不会报错，DTO 只放需要的字段。
 - **标量类型直接查**：`RawOne[int64](ctx, db, "SELECT COUNT(*) ...")`、`RawQuery[string](...)` 取单列。
+- **map 结果集**：`RawQuery[map[string]any](ctx, db, ...)` 按列名取值（见上文「`map[string]any` 结果集」）。
 
 两个约定（写进团队规范即可避免）：
 
 1. **别名一律用 snake_case**：`AS deptName` 在 PostgreSQL 会折叠成 `deptname`，与 `dept_name` 匹配不上；MySQL 虽保留大小写但 `deptName` ≠ `dept_name`。
 2. **JOIN 出现同名列时必须用别名消歧**：`SELECT u.id, d.id` 两列都会落进 `Id` 字段，后者覆盖前者。
 
-`Repo[T]` 提供同名透传（`repo.RawQuery / RawOne / RawExec`，绑定到 T）；结果类型不是 T 时用包级函数 `orm.RawQuery[DTO](ctx, repo.DB(), ...)`。
+`Repo[T]` 提供同名透传（`repo.RawQuery / RawOne / RawExec / RawIter`，绑定到 T）；结果类型不是 T 时用包级函数 `orm.RawQuery[DTO](ctx, repo.DB(), ...)`。
 
 > 防注入底线不变：SQL 文本由你负责（它是 raw 的意义所在），**参数永远走 `?` / `$1` 绑定**，不要字符串拼接。
 
@@ -1468,6 +1516,42 @@ db = db.WithHooks(&MyAuditHook{})
 
 `Args` 在触发时已被框架拷贝，钩子内读取安全；未注册任何 Hook 时完全不触发、不分配，零运行时开销。
 
+---
+
+## 实体级生命周期钩子
+
+`Hook`（上面）是 SQL 级的；实体级钩子绑定在 Create / Update / Delete 语义上，直接在模型上按需实现（指针接收者），**无需注册**：
+
+```go
+func (u *User) BeforeCreate(ctx context.Context, db *orm.DB) error {
+    u.Name = strings.TrimSpace(u.Name) // 字段加工会写入本次 SQL
+    return nil
+}
+func (u *User) AfterCreate(ctx context.Context, db *orm.DB) error {
+    return notifyUserCreated(ctx, db, u.ID) // 主键 / 版本号已回填
+}
+```
+
+六个可选接口：`BeforeCreateHook / AfterCreateHook / BeforeUpdateHook / AfterUpdateHook / BeforeDeleteHook / AfterDeleteHook`，方法签名统一为 `Method(ctx context.Context, db *DB) error`，只实现关心的阶段即可。
+
+触发范围：
+
+| 组 | 触发的入口 |
+|---|---|
+| Create | `Insert / BatchInsert / Upsert / BatchUpsert / Save`（插入分支） |
+| Update | `UpdateById / Update / UpdateByIds / Save`（更新分支） |
+| Delete | `DeleteById / ForceDeleteById / DeleteByIds / ForceDeleteByIds / DeleteByKeys / ForceDeleteByKeys`（逻辑删除同样触发） |
+
+语义要点：
+
+- `Before*` 在拼装 SQL 之前执行，可修改实体字段（`OmitZero` 等按修改后的值判断）；返回错误立即中止，**不下发任何 SQL**，错误经 `%w` 包装可用 `errors.Is` 判别。
+- `After*` 只在 SQL 成功后执行（自增主键 / 乐观锁版本号已回填）；返回错误时 SQL 已生效，事务内由外层 `Transaction` 决定是否回滚。
+- 批量入口顺序：全部 `Before*` → SQL → 全部 `After*`；任一行 `Before*` 失败则整批不发 SQL。
+- `Upsert / BatchUpsert` 无论数据库走插入还是更新分支都触发 Create 组钩子。
+- 删除钩子收到的是**由主键构造的实体**（只填主键列，其余为零值），适合校验 / 审计 / 阻止删除；`BeforeDelete` 修改字段不会改变 WHERE（删除目标由主键参数固定）。需要整行快照请用 `Remove` + `RemoveListener`。
+- 钩子拿到的 `db` 在 `db.Transaction` 内即事务句柄，用同一个 `db` 读写会落在同一事务里。
+- 不触发：map 形式部分更新（`UpdateSets / UpdatePartial / UpdateByIdSets / UpdateByIdsSets` 等）、按条件批量删除（`Delete(q) / ForceDelete(q)`）、`Remove` 家族、`Raw*`，以及未实现任何钩子的模型（零开销）。
+
 ## 读写分离 / 多数据源
 
 声明主库与只读副本，框架自动按 SQL 类型路由：
@@ -1768,9 +1852,9 @@ cities, err := orm.SelectList(ctx, db,
 
 ## 路线图（Phase 2+）
 
-- `RawQuery` 体验增强：`IN` 占位符批量展开（slice → `(?, ?, ...)`）、`map[string]any` 结果集
-- ✅ 流式遍历大表 —— 已在 v0.1.14 通过 `QueryIter`（单游标 `iter.Seq2`）落地；`RawQuery` 侧的流式游标可基于同一套 `rowScanner` 后续补齐
-- 钩子（`BeforeCreate / AfterUpdate` 等，实体级回调——当前 `Hook` 是 SQL 生命周期级，二者定位不同，后续可扩展）
+- ✅ `RawQuery` 体验增强 —— 已落地：`IN` 占位符批量展开（slice → `(?, ?, ...)`，空切片改写为恒假 / 恒真谓词）与 `map[string]any` 结果集
+- ✅ 流式遍历大表 —— 已在 v0.1.14 通过 `QueryIter`（单游标 `iter.Seq2`）落地；`RawQuery` 侧的 `RawIter` 已基于同一套 `rowScanner` 补齐
+- ✅ 钩子（`BeforeCreate / AfterUpdate` 等实体级回调）—— 已通过六个可选钩子接口落地，与 SQL 生命周期级 `Hook` 互补共存
 - ✅ 聚合结果的分组映射 —— 已在 v0.1.13 通过 `SelectSum` / `SelectCount` 聚合投影 + `Aggregate[DTO]` 落地（`SelectCol` 补上了类型安全的列选择；`Select(cols ...string)` 的字符串形式保留兼容）
 - ✅ 关联预加载 / 关联映射（relation preload / association mapping）—— 已在 v0.1.7 通过 `Preload` / `PreloadOne` 落地
 - ✅ 数据库迁移（migration）—— 已在 v0.1.7 通过 `AutoMigrate` 落地（建表 + 补列 + 二级索引）；改类型 / 重命名 / 删列由 `PlanMigrate / ApplyMigrate`、有状态演进由版本化 `Migrate` 承担

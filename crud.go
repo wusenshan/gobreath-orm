@@ -217,6 +217,9 @@ func Insert[T any](ctx context.Context, db *DB, entity *T, opts ...WriteOption) 
 		}
 		cols = filtered
 	}
+	if err := invokeBeforeCreate(ctx, db, entity); err != nil {
+		return err
+	}
 	if cfg.omitZero {
 		cols = filterOmitZeroCols(meta, ev, cols)
 	}
@@ -251,7 +254,10 @@ func Insert[T any](ctx context.Context, db *DB, entity *T, opts ...WriteOption) 
 		if err := db.queryRowContext(ctx, sqlStr, args...).Scan(&id); err != nil {
 			return err
 		}
-		return setFieldValue(fieldByCol(ev, meta, meta.pk.colName), id)
+		if err := setFieldValue(fieldByCol(ev, meta, meta.pk.colName), id); err != nil {
+			return err
+		}
+		return invokeAfterCreate(ctx, db, entity)
 	}
 
 	res, err := db.execContext(ctx, sqlStr, args...)
@@ -265,7 +271,7 @@ func Insert[T any](ctx context.Context, db *DB, entity *T, opts ...WriteOption) 
 			}
 		}
 	}
-	return nil
+	return invokeAfterCreate(ctx, db, entity)
 }
 
 // BatchInsert 批量插入切片实体。
@@ -287,6 +293,11 @@ func BatchInsert[T any](ctx context.Context, db *DB, entities []T, opts ...Write
 			return err
 		}
 		cols = filtered
+	}
+	for i := range entities {
+		if err := invokeBeforeCreate(ctx, db, &entities[i]); err != nil {
+			return err
+		}
 	}
 	if cfg.omitZero {
 		cols = filterOmitZeroColsBatch(meta, entities, cols)
@@ -333,6 +344,11 @@ func BatchInsert[T any](ctx context.Context, db *DB, entities []T, opts ...Write
 			return err
 		}
 		if _, err := db.execContext(ctx, sqlStr, args...); err != nil {
+			return err
+		}
+	}
+	for i := range entities {
+		if err := invokeAfterCreate(ctx, db, &entities[i]); err != nil {
 			return err
 		}
 	}
@@ -394,6 +410,12 @@ func bindVal(meta *modelMeta, col string, val any) (any, error) {
 // PG/SQLite 则会原样拼进 ON CONFLICT，交给数据库报错。前置校验让两种方言的行为一致。
 // 反过来说：**MySQL 上「冲突键写对了」也不代表生效**，真正的判定依据是表上的唯一索引。
 func Upsert[T any](ctx context.Context, db *DB, entity *T, conflictCols []string, opts ...WriteOption) error {
+	return upsertImpl[T](ctx, db, entity, conflictCols, true, opts...)
+}
+
+// upsertImpl 是 Upsert 的实现体；runHooks=false 供 BatchUpsert 的 MySQL 逐行回退复用
+// （钩子已由 BatchUpsert 统一在整批层面触发，避免逐行回退时重复调用）。
+func upsertImpl[T any](ctx context.Context, db *DB, entity *T, conflictCols []string, runHooks bool, opts ...WriteOption) error {
 	meta := getMeta[T]()
 	cfg := applyWriteOptions(opts...)
 	ev := reflect.ValueOf(entity).Elem()
@@ -404,6 +426,11 @@ func Upsert[T any](ctx context.Context, db *DB, entity *T, conflictCols []string
 			return err
 		}
 		cols = filtered
+	}
+	if runHooks {
+		if err := invokeBeforeCreate(ctx, db, entity); err != nil {
+			return err
+		}
 	}
 	if cfg.omitZero {
 		cols = filterOmitZeroCols(meta, ev, cols)
@@ -466,6 +493,9 @@ func Upsert[T any](ctx context.Context, db *DB, entity *T, conflictCols []string
 			if err := setFieldValue(fieldByCol(ev, meta, meta.pk.colName), id); err != nil {
 				return err
 			}
+			if runHooks {
+				return invokeAfterCreate(ctx, db, entity)
+			}
 			return nil
 		}
 	}
@@ -480,6 +510,9 @@ func Upsert[T any](ctx context.Context, db *DB, entity *T, conflictCols []string
 				return err
 			}
 		}
+	}
+	if runHooks {
+		return invokeAfterCreate(ctx, db, entity)
 	}
 	return nil
 }
@@ -629,6 +662,11 @@ func BatchUpsert[T any](ctx context.Context, db *DB, entities []T, conflictCols 
 		}
 		cols = filtered
 	}
+	for i := range entities {
+		if err := invokeBeforeCreate(ctx, db, &entities[i]); err != nil {
+			return err
+		}
+	}
 	if cfg.omitZero {
 		cols = filterOmitZeroColsBatch(meta, entities, cols)
 	}
@@ -717,7 +755,9 @@ func BatchUpsert[T any](ctx context.Context, db *DB, entities []T, conflictCols 
 			}
 			if _, ok := db.dialect.(upsertPKCapturingDialect); ok {
 				for i := start; i < end; i++ {
-					if err := Upsert[T](ctx, db, &entities[i], cc, opts...); err != nil {
+					// 走无钩子内核：BeforeCreate/AfterCreate 已由 BatchUpsert 在整批层面
+					// 统一触发，这里再调 Upsert 会让本批实体被重复钩住。
+					if err := upsertImpl[T](ctx, db, &entities[i], cc, false, opts...); err != nil {
 						return err
 					}
 				}
@@ -725,6 +765,11 @@ func BatchUpsert[T any](ctx context.Context, db *DB, entities []T, conflictCols 
 			}
 		}
 		if _, err := db.execContext(ctx, sqlStr, args...); err != nil {
+			return err
+		}
+	}
+	for i := range entities {
+		if err := invokeAfterCreate(ctx, db, &entities[i]); err != nil {
 			return err
 		}
 	}
@@ -991,6 +1036,9 @@ func updateByIdImpl[T any](ctx context.Context, db *DB, entity *T, opts ...Write
 		}
 		cols = filtered
 	}
+	if err := invokeBeforeUpdate(ctx, db, entity); err != nil {
+		return 0, err
+	}
 	if cfg.omitZero {
 		cols = filterOmitZeroCols(meta, ev, cols)
 	}
@@ -1063,6 +1111,9 @@ func updateByIdImpl[T any](ctx context.Context, db *DB, entity *T, opts ...Write
 			return 0, err
 		}
 	}
+	if err := invokeAfterUpdate(ctx, db, entity); err != nil {
+		return 0, err
+	}
 	return n, nil
 }
 
@@ -1120,6 +1171,9 @@ func Update[T any](ctx context.Context, db *DB, q *Query[T], entity *T, opts ...
 		}
 		cols = filtered
 	}
+	if err := invokeBeforeUpdate(ctx, db, entity); err != nil {
+		return err
+	}
 	if cfg.omitZero {
 		cols = filterOmitZeroCols(meta, ev, cols)
 	}
@@ -1165,8 +1219,10 @@ func Update[T any](ctx context.Context, db *DB, q *Query[T], entity *T, opts ...
 	if s := logicSuffix(resolveLogic(meta, db), db.dialect, q.unscoped); s != "" {
 		sqlStr += " AND " + s
 	}
-	_, err := db.execContext(ctx, sqlStr, args...)
-	return err
+	if _, err := db.execContext(ctx, sqlStr, args...); err != nil {
+		return err
+	}
+	return invokeAfterUpdate(ctx, db, entity)
 }
 
 // ---- 部分更新（多字段 / map）----
@@ -1435,6 +1491,10 @@ func DeleteById[T any](ctx context.Context, db *DB, pk ...any) error {
 	if len(pk) != len(meta.pks) {
 		return pkArgCountErr(meta, "DeleteById", len(pk))
 	}
+	sess, err := beginDeleteHooks[T](ctx, db, meta, [][]any{pk})
+	if err != nil {
+		return err
+	}
 	d := db.dialect
 	if li := resolveLogic(meta, db); li != nil {
 		phIdx := 1 // SET 子句的删除值占 Placeholder(1)，主键占位符从 2 起
@@ -1449,15 +1509,19 @@ func DeleteById[T any](ctx context.Context, db *DB, pk ...any) error {
 		if s := logicSuffix(li, d, false); s != "" {
 			sqlStr += " AND " + s
 		}
-		_, err := db.execContext(ctx, sqlStr, args...)
-		return err
+		if _, err := db.execContext(ctx, sqlStr, args...); err != nil {
+			return err
+		}
+		return sess.finish()
 	}
 	phIdx := 0
 	nextPh := func() string { phIdx++; return d.Placeholder(phIdx) }
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s",
 		quoteTable(meta.finalTable(db.prefix), d), pkEqWhere(meta, d, nextPh))
-	_, err := db.execContext(ctx, sqlStr, pk...)
-	return err
+	if _, err := db.execContext(ctx, sqlStr, pk...); err != nil {
+		return err
+	}
+	return sess.finish()
 }
 
 // Delete 按查询条件「逻辑删除」（若模型存在生效的逻辑删除列且未 Unscoped），否则物理删除；禁止无条件全表删除。
@@ -1510,13 +1574,19 @@ func ForceDeleteById[T any](ctx context.Context, db *DB, pk ...any) error {
 	if len(pk) != len(meta.pks) {
 		return pkArgCountErr(meta, "ForceDeleteById", len(pk))
 	}
+	sess, err := beginDeleteHooks[T](ctx, db, meta, [][]any{pk})
+	if err != nil {
+		return err
+	}
 	d := db.dialect
 	phIdx := 0
 	nextPh := func() string { phIdx++; return d.Placeholder(phIdx) }
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s",
 		quoteTable(meta.finalTable(db.prefix), d), pkEqWhere(meta, d, nextPh))
-	_, err := db.execContext(ctx, sqlStr, pk...)
-	return err
+	if _, err := db.execContext(ctx, sqlStr, pk...); err != nil {
+		return err
+	}
+	return sess.finish()
 }
 
 // ForceDelete 无视逻辑删除列，按查询条件物理删除；禁止无条件全表删除。
@@ -1597,6 +1667,10 @@ func DeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, error) 
 	if len(ids) == 0 {
 		return 0, fmt.Errorf("orm: DeleteByIds: %w：空 ID 列表", ErrInvalidArgument)
 	}
+	sess, err := beginDeleteHooks[T](ctx, db, meta, deleteKeysFromIDs(ids))
+	if err != nil {
+		return 0, err
+	}
 	d := db.dialect
 	if li := resolveLogic(meta, db); li != nil {
 		// 实参顺序必须与占位符在 SQL 文本中的出现顺序一致：SET 在 WHERE 之前，
@@ -1618,7 +1692,14 @@ func DeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, error) 
 		if err != nil {
 			return 0, err
 		}
-		return res.RowsAffected()
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		if err := sess.finish(); err != nil {
+			return 0, err
+		}
+		return n, nil
 	}
 	inPh, args := idsIN(d, 1, ids)
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
@@ -1627,7 +1708,14 @@ func DeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, error) 
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := sess.finish(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // ForceDeleteByIds 无视逻辑删除列，按主键列表物理删除。
@@ -1644,6 +1732,10 @@ func ForceDeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, er
 	if len(ids) == 0 {
 		return 0, fmt.Errorf("orm: ForceDeleteByIds: %w：空 ID 列表", ErrInvalidArgument)
 	}
+	sess, err := beginDeleteHooks[T](ctx, db, meta, deleteKeysFromIDs(ids))
+	if err != nil {
+		return 0, err
+	}
 	d := db.dialect
 	inPh, args := idsIN(d, 1, ids)
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
@@ -1652,7 +1744,14 @@ func ForceDeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := sess.finish(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // ---- 按主键元组批量操作（复合主键的批量形态）----
@@ -1699,6 +1798,10 @@ func DeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64, err
 	if err := validatePKTuples(meta, "DeleteByKeys", keys); err != nil {
 		return 0, err
 	}
+	sess, err := beginDeleteHooks[T](ctx, db, meta, keys)
+	if err != nil {
+		return 0, err
+	}
 	d := db.dialect
 	if li := resolveLogic(meta, db); li != nil {
 		// 同 DeleteByIds：SET 的删除值占 Placeholder(1)，主键条件占位符从 2 起。
@@ -1716,7 +1819,14 @@ func DeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64, err
 		if err != nil {
 			return 0, err
 		}
-		return res.RowsAffected()
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		if err := sess.finish(); err != nil {
+			return 0, err
+		}
+		return n, nil
 	}
 	w, args := pkTupleWhere(meta, d, keys, 1)
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s", quoteTable(meta.finalTable(db.prefix), d), w)
@@ -1724,7 +1834,14 @@ func DeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64, err
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := sess.finish(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // ForceDeleteByKeys 无视逻辑删除列，按主键元组列表物理删除。
@@ -1737,6 +1854,10 @@ func ForceDeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64
 	if err := validatePKTuples(meta, "ForceDeleteByKeys", keys); err != nil {
 		return 0, err
 	}
+	sess, err := beginDeleteHooks[T](ctx, db, meta, keys)
+	if err != nil {
+		return 0, err
+	}
 	d := db.dialect
 	w, args := pkTupleWhere(meta, d, keys, 1)
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s", quoteTable(meta.finalTable(db.prefix), d), w)
@@ -1744,7 +1865,14 @@ func ForceDeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := sess.finish(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // UpdateByIds 按主键逐条更新一批实体，是 UpdateById 的多行形态。

@@ -216,8 +216,8 @@ func (r *Repo[T]) Transaction(ctx context.Context, fn func(tx *Repo[T]) error) e
 	})
 }
 
-// RawQuery / RawOne / RawExec 透传原生 SQL 能力（绑定到本 Repo 的 T 与 db）。
-// 结果类型不是 T 时（JOIN 出来的 DTO），请改用包级函数：
+// RawQuery / RawOne / RawExec / RawIter 透传原生 SQL 能力（绑定到本 Repo 的 T 与 db）。
+// 结果类型不是 T 时（JOIN 出来的 DTO / map[string]any），请改用包级函数：
 //
 //	vos, err := orm.RawQuery[UserDeptVO](ctx, repo.DB(), "SELECT ... JOIN ...")
 func (r *Repo[T]) RawQuery(ctx context.Context, query string, args ...any) ([]T, error) {
@@ -230,4 +230,9 @@ func (r *Repo[T]) RawOne(ctx context.Context, query string, args ...any) (T, err
 
 func (r *Repo[T]) RawExec(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	return RawExec(ctx, r.db, query, args...)
+}
+
+// RawIter 是本 Repo 绑定类型 T 的原生 SQL 流式游标，语义与包级 RawIter 一致。
+func (r *Repo[T]) RawIter(ctx context.Context, query string, args ...any) iter.Seq2[*T, error] {
+	return RawIter[T](ctx, r.db, query, args...)
 }

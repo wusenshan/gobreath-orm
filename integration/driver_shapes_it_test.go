@@ -22,10 +22,11 @@ import (
 //	timestamptz    time.Time (+0800 CST)    time.Time (+0000 UTC)
 //
 // 即 pgx 会把 numeric / uuid / 数组解码成 string，而 lib/pq 一律给 []byte。
-// 本用例走的是 RawOne / RawQuery 的**标量**路径：scanRaw 对非结构体目标直接 rows.Scan，
+// 本用例走的是 RawOne / RawQuery 的**标量**路径：rawScalarScanner 对非结构体目标直接 rows.Scan，
 // 类型转换交给 database/sql 的 convertAssign（框架不介入）—— 实测两条驱动在这里结果一致，
-// 是标准库兜住的。框架**自己**分派类型的只有模型字段路径（model.go 的 assignString /
-// assignFloat ...），那条路径的跨驱动验证见 driver_types_it_test.go。
+// 是标准库兜住的。（map[string]any 结果由 rawMapScanner 把 []byte 统一归一化为 string，
+// 跨驱动一致性见 raw_enhance_it_test.go。）框架**自己**分派类型的只有模型字段路径
+// （model.go 的 assignString / assignFloat ...），那条路径的跨驱动验证见 driver_types_it_test.go。
 //
 // 断言的是用户可见的等价值（数值、文本内容、时间点），不是驱动实现细节：
 // 驱动升级改变返回形态是允许的，但读出的值必须仍然正确。

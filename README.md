@@ -241,6 +241,7 @@ err := db.Transaction(ctx, func(tx *orm.DB) error { /* ... */ return nil })
 
 db = db.WithHooks(auditHook{})          // On(HookEvent) around every exec/query
 db = db.WithRemoveListener(auditPrint)  // row-level snapshot of hard deletes
+// or implement BeforeCreate / AfterCreate / BeforeUpdate / ... on the model itself — no registration
 ```
 `Config.ReadWrite` routes writes to the primary and reads to replicas round-robin;
 `SELECT ... FOR UPDATE` is detected and sent to the primary too.
@@ -271,8 +272,12 @@ is exactly what was deleted. Guards (zero PK, no WHERE, LIMIT/OFFSET) fail befor
 - `orm.Migrate` / `orm.AppliedMigrations` — versioned migrations (`Up` SQL + optional `UpFunc`), one
   transaction per version, applied versions skipped, history in `orm_schema_migrations`.
 - `orm.Preload(ctx, db, &users, "Articles")` — has_many / has_one / belongs_to in batched queries (no N+1).
-- `Distinct()`, and raw escape hatches `RawQuery / RawOne / RawExec` with struct scanning
-  (DTOs allowed, no table mapping required).
+- `Distinct()`, and raw escape hatches `RawQuery / RawOne / RawExec / RawIter` with struct / DTO /
+  `map[string]any` / scalar scanning; slice arguments expand `IN (?)` → `IN (?, ?, ...)`, and
+  `RawIter` streams large results without loading them into memory.
+- Entity-level lifecycle hooks — implement any of `BeforeCreate / AfterCreate / BeforeUpdate /
+  AfterUpdate / BeforeDelete / AfterDelete` on a model; `Before*` can mutate fields or veto with no
+  SQL issued, `After*` runs after key / version write-back.
 </details>
 
 <details>
@@ -314,6 +319,9 @@ Being explicit is cheaper than you finding out at 2am:
 - **MySQL vector search requires HeatWave on OCI or MySQL AI** (see the caveat above).
 - **No association cascade writes.** `Preload` reads relations; it does not create/update/delete
   children for you the way GORM's `Association` does.
+- **Entity hooks only fire for entity-based entries.** `Before*/After*` run on entity CRUD, batch
+  entity writes, and key-based deletes; map-based partial updates, conditional bulk deletes,
+  `Remove*`, and `Raw*` do not trigger them (use SQL-level `Hook` or `RemoveListener` there).
 - **Migrations stay explicit about destructive changes.** `AutoMigrate` only creates tables, adds
   missing columns and indexes. Type changes, renames and drops go through `PlanMigrate` /
   `ApplyMigrate` and require setting `AllowDestructive` once a plan includes them; `Migrate` runs

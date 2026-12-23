@@ -61,13 +61,14 @@ Its guiding principle is **fail loudly instead of guessing**: invalid column nam
 - 🔒 **Native transactions**: `db.Transaction(ctx, func(tx *orm.DB) error)`.
 - 📦 **JSON columns**: tag a field with `db:"meta,json"` and map/struct fields are marshalled to and from the JSON column automatically; path queries and `JSON_CONTAINS / @>` containment are supported on all three dialects.
 - 🛡 **Three-layer injection defence**: parameterized value binding + column names restricted to the struct-tag whitelist + table-name validation and quoting.
-- ⚡ **Raw SQL escape hatch**: `RawQuery / RawOne / RawExec` run arbitrary SQL and scan results automatically; column aliases and non-table DTOs are supported (the equivalent of handing complex SQL to XML in MyBatis-Plus).
+- ⚡ **Raw SQL escape hatch**: `RawQuery / RawOne / RawExec / RawIter` run arbitrary SQL and scan results automatically; column aliases, non-table DTOs, `map[string]any` and scalars are supported, slice arguments expand `IN (?)` → `IN (?, ?, ...)` (and rename PG `$n`), and `RawIter` streams rows (the equivalent of handing complex SQL to XML in MyBatis-Plus).
 - ⚙️ **Struct-based config**: `orm.Open(orm.Config{...})` configures driver / prefix / logger / pool in one named-argument struct; the older `Open(driver, dsn)` form still works.
 - 🔗 **Joins**: `Join / LeftJoin / RightJoin` (plus `As` alias variants) with a main-table `Alias()`; table names are whitelisted and the `ON` clause is passed through verbatim; `Select` accepts aliased columns like `u.name`.
 - 🔁 **Upsert**: `Upsert / BatchUpsert` dispatched by dialect — `ON CONFLICT ... DO UPDATE` on PostgreSQL / SQLite, `ON DUPLICATE KEY UPDATE` on MySQL. Conflict key defaults to the primary key (all key columns for composite keys) and can be overridden with `conflictCols []string`; auto-increment keys are written back (via `RETURNING` on PG/SQLite, `LAST_INSERT_ID(id)` on MySQL; `BatchUpsert` backfills too — multi-row `RETURNING` aligned by row order on PG/SQLite, per-row `Upsert` fallback on MySQL when a backfill is needed).
 - 🎯 **Partial updates (multi-column / map)**: `Query.Set(col, val)` + `UpdateSets`, or `UpdatePartial / UpdateByIdSets` with `map[string]any`. A `WHERE` clause is mandatory — unbounded updates are rejected.
 - 🔐 **Optimistic locking**: mark a version column with `db:"version,version"` (or `Config.OptimisticField`); `UpdateById / UpdateByIdSets` add `WHERE version = ?` and `SET version = version + 1`, returning `ErrOptimisticLock` on conflict.
 - 🪝 **SQL lifecycle hooks**: register a `Hook` implementation via `Config.Hooks` or `db.WithHooks(...)`; `On(HookEvent)` fires before and after every `exec` / `query`, giving you auditing, rate limiting, and tracing without touching call sites. Zero cost when unregistered.
+- 🪝 **Entity-level lifecycle hooks**: implement any of `BeforeCreate / AfterCreate / BeforeUpdate / AfterUpdate / BeforeDelete / AfterDelete` on a model — no registration; `Before*` can mutate fields and abort with no SQL issued, `After*` runs after key / version write-back. Complements SQL-level `Hook`.
 - 🌐 **Read/write splitting and multiple data sources**: `Config.ReadWrite` (or the equivalent `Config.MultiSource`) declares a primary plus read replicas; writes are routed to the primary, reads round-robin across replicas, and transactions fall back to the primary. **Pessimistic reads such as `SELECT ... FOR UPDATE` / `FOR SHARE` are detected and routed to the primary** so locks are not silently lost on a read replica. The router is mutex-protected and concurrency-safe.
 - 🗃 **AutoMigrate**: `db.AutoMigrate(ctx, &User{}, &Order{})` creates tables idempotently (`CREATE TABLE IF NOT EXISTS`), **adds missing columns to existing tables** (`ALTER TABLE ADD COLUMN`, add-only), and creates secondary indexes (PG/SQLite use `CREATE INDEX IF NOT EXISTS`; MySQL has no such clause, so idempotency comes from ignoring "index already exists"). DDL is generated for all three dialects, including `,vector(N)` (PG `vector(N)` / MySQL `VECTOR(N)` / SQLite `TEXT`), `,json` (PG `JSONB` / MySQL `JSON` / SQLite `TEXT`), single-column `,unique` / `,index` and **composite unique / composite indexes** `,unique:colA+colB` / `,index:colA+colB`; optional `Config.StrictTypeCheck` flags **column type drift** with an explicit error (off by default). No external migration tool required to keep schema and structs aligned.
 - 🔗 **Preload**: `orm.Preload(ctx, db, &users, "Articles")` batch-loads **has_many / has_one / belongs_to** associations, avoiding N+1 queries. The default foreign-key convention is `<type>_id` (`User` → `user_id`), overridable with `orm:"has_many;fk:user_id"` / `orm:"belongs_to;fk:xxx"`. Soft-delete filtering also applies to the child query.
@@ -835,19 +836,65 @@ The concatenation order is fixed: `... LIMIT/OFFSET → FOR UPDATE → Last`, so
 
 ## Raw SQL
 
-When the single-table builder cannot express the query (joins, subqueries, reports, dialect-specific syntax), hand it to `RawQuery / RawOne / RawExec` — the equivalent of handing complex SQL to XML in MyBatis-Plus. Arguments are still placeholder-bound, SQL logging / slow-query reporting share the same pipeline as normal CRUD, and passing a `*DB` from inside a transaction runs the statement in that transaction.
+When the single-table builder cannot express the query (joins, subqueries, reports, dialect-specific syntax), hand it to `RawQuery / RawOne / RawExec / RawIter` — the equivalent of handing complex SQL to XML in MyBatis-Plus. Arguments are still placeholder-bound, SQL logging / slow-query reporting share the same pipeline as normal CRUD, and passing a `*DB` from inside a transaction runs the statement in that transaction.
 
 ```go
 // Multiple rows: write any JOIN / subquery, results are scanned into []T.
 users, err := orm.RawQuery[User](ctx, db,
     "SELECT * FROM users WHERE age > ? AND status = ?", 18, 1)
 
+// Slice arguments expand automatically: IN (?) -> IN (?, ?, ...) (PG $n is renumbered).
+users, err := orm.RawQuery[User](ctx, db,
+    "SELECT * FROM users WHERE id IN (?) AND status = ?", []int64{7, 9}, 1)
+
 // Inserts / updates / deletes / DDL
-res, err := orm.RawExec(ctx, db, "UPDATE users SET status = ? WHERE id IN (?, ?)", 1, 7, 9)
+res, err := orm.RawExec(ctx, db, "UPDATE users SET status = ? WHERE id IN (?)", 1, []int64{7, 9})
 
 // Named parameters: natively supported by database/sql, use them directly.
 u, err := orm.RawOne[User](ctx, db, "SELECT * FROM users WHERE id = :id", sql.Named("id", 7))
 ```
+
+### Batch slice expansion (`IN (?)`)
+
+All four entry points (`RawQuery / RawOne / RawExec / RawIter`) share the same expansion rules:
+
+- **SQL is only parsed when a slice is actually passed**: with no slice arguments the query and arguments pass through untouched (zero parsing cost, existing callers unaffected).
+- **Placeholder styles**: `?` (MySQL / SQLite) consumes arguments in order; `$n` (PG) is renumbered by first appearance, supporting out-of-order and repeated references (`$1 ... $1` reuses the same numbers).
+- **Lexer-aware**: `?` / `$1` inside string literals, quoted identifiers, comments, PG `dollar-quoted` strings and `E'...'` strings are never expanded (dialect rules cover MySQL backslash escapes and `#` comments, SQLite `[col]` identifiers, and PG nested block comments).
+- **Not treated as slices**: `[]byte` (and any slice/array of `uint8`) and `driver.Valuer` implementations bind as scalars; mixing SQLite `?NNN` with expansion returns `ErrNotSupported`.
+- **Empty slice = empty set**: only allowed at an `IN` list position (`IN (?)` / `IN ?` and `NOT IN` variants). The whole predicate is rewritten to `IN (NULL) IS TRUE` (positive) or `IN (NULL) IS NOT FALSE` (`NOT IN`, replacing the `NOT` too) — IN is always false, NOT IN always true, independent of column type (verified on all three dialects). An empty slice anywhere else (e.g. `SELECT ?`) or mixed into `IN (?, ?)` returns `ErrInvalidArgument` instead of broken SQL.
+- **Explicit errors**: placeholder/argument count mismatch, out-of-range or unreferenced `$n`, and conflicting renumbering all return errors wrapping `ErrInvalidArgument`.
+
+### `map[string]any` result sets
+
+With `T = map[string]any`, each row is returned as "column name → value", handy for dynamic-column reports and exploratory queries:
+
+```go
+rows, err := orm.RawQuery[map[string]any](ctx, db,
+    "SELECT id, name, meta FROM users WHERE city IN (?)", []string{"bj", "sh"})
+// rows[0]["name"] is always a string (PG pgx's string and lib/pq's []byte are normalised)
+```
+
+- **`[]byte` is normalised to `string`**: smoothing over PG pgx vs lib/pq driver differences so values have the same Go type across drivers;
+- **NULL becomes `nil`**; other driver values pass through as `database/sql` returns them;
+- **Duplicate result columns fail explicitly** (same-named keys would overwrite each other, never silently lose data);
+- Only `map[string]any` is supported; other map types return `ErrInvalidArgument` before touching the database.
+
+### Streaming cursor `RawIter`
+
+For large result sets / exports / ETL, `RawIter` yields rows one at a time without pulling the full result into memory:
+
+```go
+for u, err := range orm.RawIter[User](ctx, db,
+    "SELECT * FROM users WHERE id IN (?) ORDER BY id", ids) {
+    if err != nil {
+        return err
+    }
+    process(u)
+}
+```
+
+Semantics match `QueryIter`: scanning is identical to `RawQuery` (table structs / DTOs / `map[string]any` / scalars), slice expansion applies too, a failure yields `(nil, err)` once and stops, an empty result yields zero rows and no error, and an early `break` / `return` closes the cursor and returns the connection immediately (see `QueryIter` for the connection-holding cost and isolation caveats).
 
 ### Column aliases and DTOs (non-table structs)
 
@@ -870,13 +917,14 @@ Mapping rules:
 - **Exact column-name matching**: `db` tag first; without a tag, the snake_case form of the field name. An `AS` alias in the SQL becomes the returned column name, so a snake_case alias is enough to hit the field.
 - **Unmatched columns are ignored**: extra columns from `SELECT u.*` do not cause errors; the DTO only carries the fields it declares.
 - **Scalars work directly**: `RawOne[int64](ctx, db, "SELECT COUNT(*) ...")`, `RawQuery[string](...)` for a single column.
+- **Map result sets**: `RawQuery[map[string]any](ctx, db, ...)` returns column-name-to-value maps (see "`map[string]any` result sets" above).
 
 Two conventions (put them in your team style guide and they stop being issues):
 
 1. **Always use snake_case aliases**: `AS deptName` folds to `deptname` in PostgreSQL and never matches `dept_name`; MySQL preserves the case but `deptName` ≠ `dept_name`.
 2. **Disambiguate same-named columns in joins**: `SELECT u.id, d.id` maps both into `Id`, and the latter overwrites the former.
 
-`Repo[T]` forwards these under the same names (`repo.RawQuery / RawOne / RawExec`, bound to `T`); when the result type is not `T`, use the package-level function `orm.RawQuery[DTO](ctx, repo.DB(), ...)`.
+`Repo[T]` forwards these under the same names (`repo.RawQuery / RawOne / RawExec / RawIter`, bound to `T`); when the result type is not `T`, use the package-level function `orm.RawQuery[DTO](ctx, repo.DB(), ...)`.
 
 > The injection baseline still holds: you own the SQL text (that is the point of "raw"), but **arguments must always go through `?` / `$1` binding** — never string-concatenated.
 
@@ -1303,6 +1351,42 @@ db = db.WithHooks(&MyAuditHook{})
 
 ---
 
+## Entity-level lifecycle hooks
+
+The `Hook` above is SQL-level; entity-level hooks bind to Create / Update / Delete semantics. Implement any of them on the model (pointer receivers) — **no registration required**:
+
+```go
+func (u *User) BeforeCreate(ctx context.Context, db *orm.DB) error {
+    u.Name = strings.TrimSpace(u.Name) // mutations are included in this SQL
+    return nil
+}
+func (u *User) AfterCreate(ctx context.Context, db *orm.DB) error {
+    return notifyUserCreated(ctx, db, u.ID) // key / version already written back
+}
+```
+
+Six optional interfaces: `BeforeCreateHook / AfterCreateHook / BeforeUpdateHook / AfterUpdateHook / BeforeDeleteHook / AfterDeleteHook`, all with the signature `Method(ctx context.Context, db *DB) error`; implement only the phases you care about.
+
+Trigger scope:
+
+| Group | Entry points |
+|---|---|
+| Create | `Insert / BatchInsert / Upsert / BatchUpsert / Save` (insert branch) |
+| Update | `UpdateById / Update / UpdateByIds / Save` (update branch) |
+| Delete | `DeleteById / ForceDeleteById / DeleteByIds / ForceDeleteByIds / DeleteByKeys / ForceDeleteByKeys` (logical delete triggers too) |
+
+Semantics:
+
+- `Before*` runs before SQL is built and may mutate entity fields (options such as `OmitZero` see the mutated values); returning an error aborts immediately with **no SQL issued**, wrapped via `%w` so `errors.Is` works.
+- `After*` runs only after the SQL succeeds (auto-increment key / optimistic-lock version already written back); an error means the SQL has taken effect and, inside a transaction, the outer `Transaction` decides whether to roll back.
+- Batch entries run every `Before*` → SQL → every `After*`; any `Before*` failure aborts the whole batch before SQL.
+- `Upsert / BatchUpsert` always trigger the Create group regardless of whether the database took the insert or update branch.
+- Delete hooks receive an entity **constructed from the primary key** (only key fields populated, the rest zero) — suited to validation / audit / vetoing; mutating fields in `BeforeDelete` does not change the `WHERE` clause (the target is fixed by the key arguments). Full row snapshots belong to `Remove` + `RemoveListener`.
+- The `db` passed to hooks is the transaction handle inside `db.Transaction`; using it keeps reads and writes in the same transaction.
+- Not triggered by: map-based partial updates (`UpdateSets / UpdatePartial / UpdateByIdSets / UpdateByIdsSets`, etc.), conditional batch deletes (`Delete(q) / ForceDelete(q)`), the `Remove` family, `Raw*`, or models implementing no hooks (zero overhead).
+
+---
+
 ## Read/write splitting and multiple data sources
 
 Declare a primary and read replicas; the framework routes by SQL type:
@@ -1595,9 +1679,9 @@ Adding a dialect means implementing the `Dialect` interface (`QuoteIdent` / `Pla
 
 ## Roadmap (Phase 2+)
 
-- `RawQuery` ergonomics: batch expansion of `IN` placeholders (slice → `(?, ?, ...)`), `map[string]any` result sets
-- ✅ Streaming large tables — shipped in v0.1.14 as `QueryIter` (single cursor, `iter.Seq2`); a streaming cursor for `RawQuery` can reuse the same `rowScanner`
-- Entity-level hooks (`BeforeCreate / AfterUpdate`, …) — the current `Hook` is SQL-lifecycle level; the two are different concerns and both can coexist
+- ✅ `RawQuery` ergonomics — shipped: batch `IN` placeholder expansion (slice → `(?, ?, ...)`, empty slices rewritten to always-false / always-true predicates) and `map[string]any` result sets
+- ✅ Streaming large tables — shipped in v0.1.14 as `QueryIter` (single cursor, `iter.Seq2`); the `RawQuery`-side `RawIter` is now in place on the same `rowScanner`
+- ✅ Entity-level hooks (`BeforeCreate / AfterUpdate`, …) — shipped as six optional hook interfaces, complementing the SQL-lifecycle `Hook`
 - ✅ Grouped mapping of aggregate results — shipped in v0.1.13 via `SelectSum` / `SelectCount` aggregate projections + `Aggregate[DTO]` (`SelectCol` added type-safe column selection; `Select(cols ...string)` is retained for compatibility)
 - ✅ Relation preload / association mapping — shipped in v0.1.7 as `Preload` / `PreloadOne`
 - ✅ Database migration — shipped in v0.1.7 as `AutoMigrate` (table creation + missing columns + secondary indexes); type changes / renames / drops are handled by `PlanMigrate / ApplyMigrate`, and stateful evolution by versioned `Migrate`
