@@ -183,7 +183,7 @@ Full guide, trade-offs and the go-live checklist → [VECTOR.en.md](VECTOR.en.md
 ## What you get
 
 <details>
-<summary><b>Conditions, <code>Or</code> blocks and MyBatis-Plus style <code>If</code></b></summary>
+<summary><b>Conditions, <code>Or</code> / nested parentheses and MyBatis-Plus style <code>If</code></b></summary>
 
 ```go
 age := orm.Col[User](func(u *User) *int { return &u.Age })
@@ -198,8 +198,14 @@ q := orm.NewQuery[User]().
 // Or() joins the next condition with OR — MyBatis-Plus .or() semantics, brackets added for you
 q.Like(name, "ali").Or().Eq(age, 30)
 // → WHERE ("name" LIKE $1 OR "age" = $2)
+
+// Where(...) groups conditions in parentheses — arbitrary nesting, no codegen
+orm.NewQuery[User]().Eq(age, 30).Where(func(w *orm.WhereGroup[User]) {
+    w.Like(name, "a").Or().Eq(name, "b")
+})
+// → WHERE "age" = $1 AND ("name" LIKE $2 OR "name" = $3)
 ```
-Operators: `Eq / Ne / Gt / Ge / Lt / Le / Like / NotLike / In / NotIn / Between / IsNull / IsNotNull`.
+Operators: `Eq / Ne / Gt / Ge / Lt / Le / Like / NotLike / In / NotIn / Between / IsNull / IsNotNull` — all available on both `Query[T]` and `WhereGroup[T]`.
 </details>
 
 <details>

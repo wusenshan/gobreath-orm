@@ -715,6 +715,37 @@ q := orm.NewQuery[User]().
 // (OR within a group, AND between groups).
 ```
 
+### Nested parentheses (`Where`)
+
+`Or()` covers flat OR groups; `Where(func(w *WhereGroup[T]) { ... })` wraps an arbitrary group of conditions in `( ... )` so it participates as a single unit in the surrounding `AND` / `OR`. Groups can be nested to any depth, and `WhereGroup[T]` supports the same condition methods (plus `Or`, `If`, `Where`) as `Query[T]`.
+
+```go
+// age = 30 AND (name = 'Alice' OR name = 'Bob')
+q := orm.NewQuery[User]().
+    Eq(ageCol, 30).
+    Where(func(w *orm.WhereGroup[User]) {
+        w.Eq(nameCol, "Alice").Or().Eq(nameCol, "Bob")
+    })
+
+// age = 30 OR (name = 'Alice' AND status = 1)
+q = orm.NewQuery[User]().
+    Eq(ageCol, 30).Or().
+    Where(func(w *orm.WhereGroup[User]) {
+        w.Eq(nameCol, "Alice").Eq(statusCol, 1)
+    })
+
+// Three levels: status = 1 AND (age > 18 OR (city = 'bj' AND name = 'Alice'))
+q = orm.NewQuery[User]().
+    Eq(statusCol, 1).
+    Where(func(w *orm.WhereGroup[User]) {
+        w.Gt(ageCol, 18).Or().Where(func(inner *orm.WhereGroup[User]) {
+            inner.Eq(cityCol, "bj").Eq(nameCol, "Alice")
+        })
+    })
+```
+
+Empty groups (e.g. all conditions skipped by `If(false, ...)`) are omitted entirely — no stray `()` and no accidental "unconditional" bypass of the `Update` / `Delete` / `RemoveQuery` guards. `Where` builds on the same `whereSQL` used by `Build`, `Count`, `Page`, `Update` and `RemoveQuery`, so placeholder numbering and dialect quoting stay consistent everywhere.
+
 ### If blocks (MyBatis-Plus style)
 
 Go has no method overloading, so conditional blocks cover that need. When `cond` is `false`, the whole block is ignored:

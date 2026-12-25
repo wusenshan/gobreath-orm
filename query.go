@@ -18,6 +18,7 @@ type where struct {
 	jsonPath     string
 	jsonContains bool
 	aggFn        string // HAVING 专用：非空表示左侧是 FN(col) 形式的聚合表达式
+	sub          [][]where // 非空时本条代表一个嵌套括号表达式（组内 OR、组间 AND，与顶层同构）
 }
 
 // order 排序项；vec=true 表示按向量距离排序。
@@ -381,6 +382,103 @@ func (q *Query[T]) If(cond bool, apply func(*Query[T])) *Query[T] {
 		apply(q)
 	}
 	return q
+}
+
+// WhereGroup 嵌套括号条件组，由 Query[T].Where / WhereGroup[T].Where 的闭包提供。
+// 用法与顶层链式条件完全一致：连续条件 AND，Or() 切 OR，可继续嵌套 Where(...)。
+// 它只收集条件，不提供任何执行方法；闭包结束后由外层包成一对括号，作为一个整体
+// 参与外层的 AND / OR。
+type WhereGroup[T any] struct {
+	q *Query[T]
+}
+
+// Where 把闭包内的条件打成一个括号组 `( ... )`，作为一个整体参与外层 AND / OR。
+//
+// 组内连续条件默认 AND，调用 Or() 与前一个条件 OR，可多层嵌套：
+//
+//	q.Eq(age, 30).Where(func(w *orm.WhereGroup[User]) {
+//	    w.Eq(name, "alice").Or().Eq(name, "bob")
+//	})
+//	// WHERE "age" = $1 AND ("name" = $2 OR "name" = $3)
+//
+// 与 Or() 组合可表达 `a OR (b AND c)`：
+//
+//	q.Eq(age, 30).Or().Where(func(w *orm.WhereGroup[User]) {
+//	    w.Eq(name, "alice").Eq(status, "active")
+//	})
+//
+// 空组（例如所有条件被 If(false) 跳过）不会拼出空括号 "()"。
+func (q *Query[T]) Where(apply func(w *WhereGroup[T])) *Query[T] {
+	sub := &Query[T]{}
+	apply(&WhereGroup[T]{q: sub})
+	if len(sub.groups) > 0 {
+		q.appendWhere(where{sub: sub.groups})
+	}
+	return q
+}
+
+func (w *WhereGroup[T]) Eq(col ColExpr, val any) *WhereGroup[T]  { w.q.Eq(col, val); return w }
+func (w *WhereGroup[T]) Ne(col ColExpr, val any) *WhereGroup[T]  { w.q.Ne(col, val); return w }
+func (w *WhereGroup[T]) Gt(col ColExpr, val any) *WhereGroup[T]  { w.q.Gt(col, val); return w }
+func (w *WhereGroup[T]) Ge(col ColExpr, val any) *WhereGroup[T]  { w.q.Ge(col, val); return w }
+func (w *WhereGroup[T]) Lt(col ColExpr, val any) *WhereGroup[T]  { w.q.Lt(col, val); return w }
+func (w *WhereGroup[T]) Le(col ColExpr, val any) *WhereGroup[T]  { w.q.Le(col, val); return w }
+func (w *WhereGroup[T]) Like(col ColExpr, val string) *WhereGroup[T] {
+	w.q.Like(col, val)
+	return w
+}
+func (w *WhereGroup[T]) LikeRight(col ColExpr, val string) *WhereGroup[T] {
+	w.q.LikeRight(col, val)
+	return w
+}
+func (w *WhereGroup[T]) LikeLeft(col ColExpr, val string) *WhereGroup[T] {
+	w.q.LikeLeft(col, val)
+	return w
+}
+func (w *WhereGroup[T]) NotLike(col ColExpr, val string) *WhereGroup[T] {
+	w.q.NotLike(col, val)
+	return w
+}
+func (w *WhereGroup[T]) NotLikeRight(col ColExpr, val string) *WhereGroup[T] {
+	w.q.NotLikeRight(col, val)
+	return w
+}
+func (w *WhereGroup[T]) NotLikeLeft(col ColExpr, val string) *WhereGroup[T] {
+	w.q.NotLikeLeft(col, val)
+	return w
+}
+func (w *WhereGroup[T]) In(col ColExpr, vals []any) *WhereGroup[T]    { w.q.In(col, vals); return w }
+func (w *WhereGroup[T]) NotIn(col ColExpr, vals []any) *WhereGroup[T] { w.q.NotIn(col, vals); return w }
+func (w *WhereGroup[T]) Between(col ColExpr, lo, hi any) *WhereGroup[T] {
+	w.q.Between(col, lo, hi)
+	return w
+}
+func (w *WhereGroup[T]) IsNull(col ColExpr) *WhereGroup[T]    { w.q.IsNull(col); return w }
+func (w *WhereGroup[T]) IsNotNull(col ColExpr) *WhereGroup[T] { w.q.IsNotNull(col); return w }
+func (w *WhereGroup[T]) Json(col ColExpr, path, op string, val any) *WhereGroup[T] {
+	w.q.Json(col, path, op, val)
+	return w
+}
+func (w *WhereGroup[T]) JsonContains(col ColExpr, val any) *WhereGroup[T] {
+	w.q.JsonContains(col, val)
+	return w
+}
+
+// Or 使组内下一个条件与前一个用 OR 连接（与 Query[T].Or 同义，仅作用于本括号组）。
+func (w *WhereGroup[T]) Or() *WhereGroup[T] { w.q.Or(); return w }
+
+// If 当 cond 为 true 时才在组内执行 apply（与 Query[T].If 同义）。
+func (w *WhereGroup[T]) If(cond bool, apply func(*WhereGroup[T])) *WhereGroup[T] {
+	if cond {
+		apply(w)
+	}
+	return w
+}
+
+// Where 在括号内继续嵌套一层括号组，支持多级 AND / OR 组合。
+func (w *WhereGroup[T]) Where(apply func(*WhereGroup[T])) *WhereGroup[T] {
+	w.q.Where(apply)
+	return w
 }
 
 func (q *Query[T]) OrderBy(col ColExpr, asc bool) *Query[T] {
@@ -1187,6 +1285,10 @@ func (q *Query[T]) agg(fn, col string) *Query[T] {
 }
 
 // whereSQL 把条件组渲染成 WHERE 子句（不含前缀 "WHERE"）。各组 AND，组内 OR。
+//
+// 条件里的 sub 是嵌套括号表达式，递归调用本函数渲染并用一对括号包住，
+// 从而在不改变现有 [][]where 结构、也不影响任何调用点（无条件守卫 / 占位符编号）的前提下
+// 支持任意深度的 AND / OR 组合。
 func whereSQL(groups [][]where, d Dialect, add func(any) int) string {
 	if len(groups) == 0 {
 		return ""
@@ -1195,6 +1297,18 @@ func whereSQL(groups [][]where, d Dialect, add func(any) int) string {
 	for _, g := range groups {
 		var parts []string
 		for _, w := range g {
+			if len(w.sub) > 0 {
+				if s := whereSQL(w.sub, d, add); s != "" {
+					// 单个 OR 组本身已带一对括号，避免套出 ((...))；
+					// 其余形态（AND 组、多个组）必须再包一层才能作为整体参与外层 OR。
+					if wrappedInParens(s) {
+						parts = append(parts, s)
+					} else {
+						parts = append(parts, "("+s+")")
+					}
+				}
+				continue
+			}
 			if w.raw {
 				parts = append(parts, fmt.Sprintf("%s %s", d.QuoteIdent(w.col), w.op))
 				continue
@@ -1251,6 +1365,26 @@ func whereSQL(groups [][]where, d Dialect, add func(any) int) string {
 		}
 	}
 	return strings.Join(groupStrs, " AND ")
+}
+
+// wrappedInParens 判断整个表达式是否被一对括号包住（而非首尾恰好是两个独立分组的括号）。
+func wrappedInParens(s string) bool {
+	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 && i != len(s)-1 {
+				return false
+			}
+		}
+	}
+	return depth == 0
 }
 
 func ascDesc(asc bool) string {

@@ -861,6 +861,37 @@ q := orm.NewQuery[User]().
 // 注意：先 Eq 再 Or()，表示下一条条件与前一条用 OR 连接（组内 OR，组间 AND）
 ```
 
+### 嵌套括号条件组（`Where`）
+
+`Or()` 解决的是一层 OR 组；需要把一组条件用括号包起来、作为一个整体参与外层 `AND` / `OR` 时，用 `Where(func(w *orm.WhereGroup[T]) { ... })`。括号可任意层嵌套，`WhereGroup[T]` 支持与 `Query[T]` 一致的全部条件方法（以及 `Or` / `If` / `Where`），无需代码生成。
+
+```go
+// age = 30 AND (name = 'Alice' OR name = 'Bob')
+q := orm.NewQuery[User]().
+    Eq(ageCol, 30).
+    Where(func(w *orm.WhereGroup[User]) {
+        w.Eq(nameCol, "Alice").Or().Eq(nameCol, "Bob")
+    })
+
+// age = 30 OR (name = 'Alice' AND status = 1)
+q = orm.NewQuery[User]().
+    Eq(ageCol, 30).Or().
+    Where(func(w *orm.WhereGroup[User]) {
+        w.Eq(nameCol, "Alice").Eq(statusCol, 1)
+    })
+
+// 三层嵌套：status = 1 AND (age > 18 OR (city = 'bj' AND name = 'Alice'))
+q = orm.NewQuery[User]().
+    Eq(statusCol, 1).
+    Where(func(w *orm.WhereGroup[User]) {
+        w.Gt(ageCol, 18).Or().Where(func(inner *orm.WhereGroup[User]) {
+            inner.Eq(cityCol, "bj").Eq(nameCol, "Alice")
+        })
+    })
+```
+
+空组（例如条件全被 `If(false, ...)` 跳过）会被整段省略，不会拼出多余的 `()`，也不会绕过 `Update` / `Delete` / `RemoveQuery` 的无条件守卫。`Where` 复用与 `Build` / `Count` / `Page` / `Update` / `RemoveQuery` 同一套 `whereSQL`，占位符编号与方言引号在各入口保持一致。
+
 ### If 条件块（对标 MyBatis-Plus 三参数）
 
 Go 不支持方法重载，因此用「条件块」统一实现。当 `cond` 为 `false` 时整段条件被忽略：
