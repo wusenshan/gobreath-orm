@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -26,7 +27,20 @@ type colRef interface{ Name() string }
 //
 // ColExpr 的类型是擦除的，orm.Sum(ctx, db, queryOfOrder, orm.Col[User](...)) 能通过编译，
 // 却会生成一条列不存在的 SQL。这里显式拦掉，把「跑到数据库才报错」提前成「调用即报错」。
-func resolveAggCol[T any](col colRef) (string, error) { return resolveColName[T](col.Name()) }
+//
+// ColAs 构造的跨表列（alias.col）走独立校验：只放行两段都是合法标识符的限定列，
+// 裸字符串仍被 resolveColName 的模型列白名单拦住，防注入边界不放松。
+func resolveAggCol[T any](col colRef) (string, error) {
+	if qc, ok := col.(interface{ Qualified() bool }); ok && qc.Qualified() {
+		name := col.Name()
+		parts := strings.Split(name, ".")
+		if len(parts) != 2 || !identRe.MatchString(parts[0]) || !identRe.MatchString(parts[1]) {
+			return "", fmt.Errorf("orm: 非法跨表列表达式 %q：应为 alias.column", name)
+		}
+		return name, nil
+	}
+	return resolveColName[T](col.Name())
+}
 
 // resolveColName 校验列名确实属于 T 的模型。
 func resolveColName[T any](name string) (string, error) {
@@ -254,7 +268,7 @@ func MinOf[T any, F any](ctx context.Context, db *DB, q *Query[T], col TColExpr[
 //
 // 列集由 ormgen 生成（类型是 orm.ColExpr，不带字段类型）时用 PluckCol。
 func Pluck[T any, F any](ctx context.Context, db *DB, q *Query[T], col TColExpr[T, F]) ([]F, error) {
-	return pluck[T, F](ctx, db, q, col.Name())
+	return pluck[T, F](ctx, db, q, col)
 }
 
 // PluckCol 是 Pluck 的「列类型未知」版本，接受任意列表达式（含 ormgen 生成的 ColExpr）。
@@ -265,12 +279,13 @@ func Pluck[T any, F any](ctx context.Context, db *DB, q *Query[T], col TColExpr[
 // 这是当前 Go 泛型的限制，不是可省的样板：F 一旦能被推导，就说明列集已经带了字段类型
 // （TCol，或后续 ormgen 生成的强类型列集），那时应该直接用 Pluck。
 func PluckCol[T any, F any](ctx context.Context, db *DB, q *Query[T], col colRef) ([]F, error) {
-	return pluck[T, F](ctx, db, q, col.Name())
+	return pluck[T, F](ctx, db, q, col)
 }
 
 // pluck 是 Pluck / PluckCol 的共用实现。
-func pluck[T any, F any](ctx context.Context, db *DB, q *Query[T], name string) ([]F, error) {
-	if _, err := resolveColName[T](name); err != nil {
+func pluck[T any, F any](ctx context.Context, db *DB, q *Query[T], col colRef) ([]F, error) {
+	name, err := resolveAggCol[T](col)
+	if err != nil {
 		return nil, err
 	}
 	qq := q.applyLogic(getMeta[T](), db).WithDialect(db.dialect).WithPrefix(db.prefix)

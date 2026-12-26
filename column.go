@@ -8,12 +8,17 @@ import (
 
 // ColExpr 字段选择器解析后的列表达式。调用点不会出现任何字符串列名。
 type ColExpr struct {
-	name string
+	name      string
+	qualified bool // true 表示 ColAs 构造的 alias.col 跨表列
 }
 
 // Name 返回解析后的列名（只读）。聚合 / 投影这类「需要列名原值」的场景用它，
 // 调试时也可以直接打印表达式看清楚到底选中了哪一列。
 func (c ColExpr) Name() string { return c.name }
+
+// Qualified 报告该列表达式是否带表别名前缀（由 ColAs 构造）。
+// 聚合 / Pluck 的白名单校验借此放行跨表列，同时继续拦截裸字符串列名。
+func (c ColExpr) Qualified() bool { return c.qualified }
 
 // TColExpr 带字段类型的列表达式：既携带列名，也携带字段的 Go 类型 F。
 //
@@ -40,6 +45,28 @@ func TCol[T any, F any](picker func(*T) *F) TColExpr[T, F] {
 // 或运行期（tag 拼错）立刻暴露，而不是生成一条错误 SQL。
 func Col[T any, F any](picker func(*T) *F) ColExpr {
 	return ColExpr{name: resolveColumn(picker)}
+}
+
+// ColAs 解析「带表别名的列表达式」，用于 JOIN 场景下引用被联接表的列：
+//
+//	od := orm.ColAs[Order]("o", func(o *Order) *int64 { return &o.UserID })
+//	q := orm.NewQuery[User]().Alias("u").
+//	    LeftJoinAs("orders", "o", `"o"."user_id" = "u"."id"`).
+//	    Eq(od, 42).OrderBy(od, false)
+//
+// 列名仍来自 T 的 db tag，只有 alias 由调用方给出（必须与 Query.Alias / JoinAs 一致），
+// 非法别名直接 panic。它让 WHERE / ORDER BY / GROUP BY / HAVING 也能像 SELECT 一样
+// 用类型安全的方式引用跨表列，而不必手敲列名字符串。
+func ColAs[T any, F any](alias string, picker func(*T) *F) ColExpr {
+	if !identRe.MatchString(alias) {
+		panic(fmt.Sprintf("orm: 非法表别名 %q：只能由字母/数字/下划线组成", alias))
+	}
+	return ColExpr{name: alias + "." + resolveColumn(picker), qualified: true}
+}
+
+// TColAs 是 ColAs 的带类型版本，与 TCol 对称（结果类型可由闭包推导）。
+func TColAs[T any, F any](alias string, picker func(*T) *F) TColExpr[T, F] {
+	return TColExpr[T, F]{ColExpr: ColAs(alias, picker)}
 }
 
 // ColOf 按结构体字段名直接取列名表达式。用于代码生成场景：生成器把字段名

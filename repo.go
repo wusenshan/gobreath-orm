@@ -211,7 +211,13 @@ func (r *Repo[T]) QueryIter(ctx context.Context, q *Query[T]) iter.Seq2[*T, erro
 // Transaction 在本 Repo 的事务中执行 fn；回调收到的是同一 T 绑定的事务仓储句柄，
 // 因此回调内同样免类型参数。fn 返回 error 时自动回滚，否则提交。
 func (r *Repo[T]) Transaction(ctx context.Context, fn func(tx *Repo[T]) error) error {
-	return r.db.Transaction(ctx, func(txDB *DB) error {
+	return r.TransactionWithOptions(ctx, nil, fn)
+}
+
+// TransactionWithOptions 与 Transaction 相同，额外支持指定隔离级别/只读模式；
+// 在已有事务内调用时自动降级为 SAVEPOINT 嵌套事务（见 DB.TransactionWithOptions）。
+func (r *Repo[T]) TransactionWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx *Repo[T]) error) error {
+	return r.db.TransactionWithOptions(ctx, opts, func(txDB *DB) error {
 		return fn(&Repo[T]{db: txDB})
 	})
 }

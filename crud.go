@@ -363,15 +363,29 @@ func BatchInsert[T any](ctx context.Context, db *DB, entities []T, opts ...Write
 // 自己追加的参数相撞。SQL 文本长度（MySQL 的 max_allowed_packet）不在考虑范围内 ——
 // 那取决于每行数据的大小，只能由调用方按 chunk 控制。
 func batchRowsPerStmt(d Dialect, cols int) int {
-	if cols <= 0 {
-		return 1
-	}
+	return chunkSizeWithFixedParams(d, 0, cols)
+}
+
+// dialectParamLimit 返回方言单条语句可安全绑定的参数上限。
+// 上限是三方实测值（SQLite 32766 变量 / PG·MySQL 65535 参数），留 8 个余量，
+// 避免与驱动自己追加的参数相撞。SQL 文本长度（MySQL max_allowed_packet）不在此列。
+func dialectParamLimit(d Dialect) int {
 	limit := 32766
 	switch dialectKind(d) {
 	case "postgres", "mysql":
 		limit = 65535
 	}
-	n := (limit - 8) / cols
+	return limit - 8
+}
+
+// chunkSizeWithFixedParams 按「固定参数个数 + 每项消耗的占位符个数」算出单条语句
+// 最多携带多少项。fixedParams 为 0、paramsPerItem 为列数时即为 batchRowsPerStmt。
+// 至少返回 1，保证即使单条语句本身超限也能推进（此时由数据库报错而非死循环）。
+func chunkSizeWithFixedParams(d Dialect, fixedParams, paramsPerItem int) int {
+	if paramsPerItem <= 0 {
+		return 1
+	}
+	n := (dialectParamLimit(d) - fixedParams) / paramsPerItem
 	if n < 1 {
 		n = 1
 	}
@@ -1623,8 +1637,8 @@ func idsIN(d Dialect, startIdx int, ids []any) (string, []any) {
 //
 // 空 ID 列表返回 ErrInvalidArgument（包装 errors.Is 可判别）：`IN ()` 不是合法 SQL，
 // 若把空列表折叠成恒真条件则等价于全表查询 —— 这类调用几乎总是漏传参数的笔误，
-// 必须显式失败而不是静默查全表。ID 数量受各方言占位符上限约束
-// （PG / MySQL 65535、SQLite 32766），超限由数据库报错，框架不做分片。
+// 必须显式失败而不是静默查全表。ID 数量超过方言参数上限时自动分片查询并合并结果
+// （与 BatchInsert / Preload / Remove 同口径）；需要整体原子请包 db.Transaction。
 func SelectByIds[T any](ctx context.Context, db *DB, ids ...any) ([]T, error) {
 	meta := getMeta[T]()
 	if !meta.hasPK() {
@@ -1637,6 +1651,26 @@ func SelectByIds[T any](ctx context.Context, db *DB, ids ...any) ([]T, error) {
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("orm: SelectByIds: %w：空 ID 列表", ErrInvalidArgument)
 	}
+	per := chunkSizeWithFixedParams(db.dialect, 0, 1)
+	if len(ids) <= per {
+		return selectByIdsChunk[T](ctx, db, meta, ids)
+	}
+	out := make([]T, 0, len(ids))
+	for start := 0; start < len(ids); start += per {
+		end := start + per
+		if end > len(ids) {
+			end = len(ids)
+		}
+		part, err := selectByIdsChunk[T](ctx, db, meta, ids[start:end])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, part...)
+	}
+	return out, nil
+}
+
+func selectByIdsChunk[T any](ctx context.Context, db *DB, meta *modelMeta, ids []any) ([]T, error) {
 	d := db.dialect
 	inPh, args := idsIN(d, 1, ids)
 	sqlStr := fmt.Sprintf("SELECT * FROM %s WHERE %s IN (%s)",
@@ -1671,6 +1705,26 @@ func DeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, error) 
 	if err != nil {
 		return 0, err
 	}
+	per := chunkSizeWithFixedParams(db.dialect, 1, 1)
+	var total int64
+	for start := 0; start < len(ids); start += per {
+		end := start + per
+		if end > len(ids) {
+			end = len(ids)
+		}
+		n, err := deleteByIdsChunk[T](ctx, db, meta, ids[start:end])
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	if err := sess.finish(); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+func deleteByIdsChunk[T any](ctx context.Context, db *DB, meta *modelMeta, ids []any) (int64, error) {
 	d := db.dialect
 	if li := resolveLogic(meta, db); li != nil {
 		// 实参顺序必须与占位符在 SQL 文本中的出现顺序一致：SET 在 WHERE 之前，
@@ -1692,14 +1746,7 @@ func DeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, error) 
 		if err != nil {
 			return 0, err
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return 0, err
-		}
-		if err := sess.finish(); err != nil {
-			return 0, err
-		}
-		return n, nil
+		return res.RowsAffected()
 	}
 	inPh, args := idsIN(d, 1, ids)
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
@@ -1708,18 +1755,11 @@ func DeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, error) 
 	if err != nil {
 		return 0, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if err := sess.finish(); err != nil {
-		return 0, err
-	}
-	return n, nil
+	return res.RowsAffected()
 }
 
 // ForceDeleteByIds 无视逻辑删除列，按主键列表物理删除。
-// 空 ID 列表返回 ErrInvalidArgument（理由同 SelectByIds）。
+// 空 ID 列表返回 ErrInvalidArgument（理由同 SelectByIds）；超长列表自动分片。
 func ForceDeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, error) {
 	meta := getMeta[T]()
 	if !meta.hasPK() {
@@ -1736,6 +1776,26 @@ func ForceDeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, er
 	if err != nil {
 		return 0, err
 	}
+	per := chunkSizeWithFixedParams(db.dialect, 0, 1)
+	var total int64
+	for start := 0; start < len(ids); start += per {
+		end := start + per
+		if end > len(ids) {
+			end = len(ids)
+		}
+		n, err := forceDeleteByIdsChunk[T](ctx, db, meta, ids[start:end])
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	if err := sess.finish(); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+func forceDeleteByIdsChunk[T any](ctx context.Context, db *DB, meta *modelMeta, ids []any) (int64, error) {
 	d := db.dialect
 	inPh, args := idsIN(d, 1, ids)
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
@@ -1744,14 +1804,7 @@ func ForceDeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if err := sess.finish(); err != nil {
-		return 0, err
-	}
-	return n, nil
+	return res.RowsAffected()
 }
 
 // ---- 按主键元组批量操作（复合主键的批量形态）----
@@ -1763,7 +1816,7 @@ func ForceDeleteByIds[T any](ctx context.Context, db *DB, ids ...any) (int64, er
 
 // SelectByKeys 按主键元组列表批量查询，自动过滤已逻辑删除的行。
 // 返回顺序与 keys 传入顺序无关；空列表或元组长度与主键列数不符返回 ErrInvalidArgument。
-// 复合主键每个元组消耗 len(pks) 个占位符，总占位符数受方言上限约束，框架不做分片。
+// 复合主键每个元组消耗 len(pks) 个占位符，超过方言参数上限时自动分片查询并合并结果。
 func SelectByKeys[T any](ctx context.Context, db *DB, keys ...[]any) ([]T, error) {
 	meta := getMeta[T]()
 	if !meta.hasPK() {
@@ -1772,6 +1825,26 @@ func SelectByKeys[T any](ctx context.Context, db *DB, keys ...[]any) ([]T, error
 	if err := validatePKTuples(meta, "SelectByKeys", keys); err != nil {
 		return nil, err
 	}
+	per := chunkSizeWithFixedParams(db.dialect, 0, len(meta.pks))
+	if len(keys) <= per {
+		return selectByKeysChunk[T](ctx, db, meta, keys)
+	}
+	out := make([]T, 0, len(keys))
+	for start := 0; start < len(keys); start += per {
+		end := start + per
+		if end > len(keys) {
+			end = len(keys)
+		}
+		part, err := selectByKeysChunk[T](ctx, db, meta, keys[start:end])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, part...)
+	}
+	return out, nil
+}
+
+func selectByKeysChunk[T any](ctx context.Context, db *DB, meta *modelMeta, keys [][]any) ([]T, error) {
 	d := db.dialect
 	w, args := pkTupleWhere(meta, d, keys, 1)
 	sqlStr := fmt.Sprintf("SELECT * FROM %s WHERE %s",
@@ -1802,6 +1875,30 @@ func DeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64, err
 	if err != nil {
 		return 0, err
 	}
+	fixed := 0
+	if resolveLogic(meta, db) != nil {
+		fixed = 1
+	}
+	per := chunkSizeWithFixedParams(db.dialect, fixed, len(meta.pks))
+	var total int64
+	for start := 0; start < len(keys); start += per {
+		end := start + per
+		if end > len(keys) {
+			end = len(keys)
+		}
+		n, err := deleteByKeysChunk[T](ctx, db, meta, keys[start:end])
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	if err := sess.finish(); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+func deleteByKeysChunk[T any](ctx context.Context, db *DB, meta *modelMeta, keys [][]any) (int64, error) {
 	d := db.dialect
 	if li := resolveLogic(meta, db); li != nil {
 		// 同 DeleteByIds：SET 的删除值占 Placeholder(1)，主键条件占位符从 2 起。
@@ -1819,14 +1916,7 @@ func DeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64, err
 		if err != nil {
 			return 0, err
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return 0, err
-		}
-		if err := sess.finish(); err != nil {
-			return 0, err
-		}
-		return n, nil
+		return res.RowsAffected()
 	}
 	w, args := pkTupleWhere(meta, d, keys, 1)
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s", quoteTable(meta.finalTable(db.prefix), d), w)
@@ -1834,18 +1924,11 @@ func DeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64, err
 	if err != nil {
 		return 0, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if err := sess.finish(); err != nil {
-		return 0, err
-	}
-	return n, nil
+	return res.RowsAffected()
 }
 
 // ForceDeleteByKeys 无视逻辑删除列，按主键元组列表物理删除。
-// 空列表 / 元组长度不符返回 ErrInvalidArgument。
+// 空列表 / 元组长度不符返回 ErrInvalidArgument；超长列表自动分片。
 func ForceDeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64, error) {
 	meta := getMeta[T]()
 	if !meta.hasPK() {
@@ -1858,6 +1941,26 @@ func ForceDeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64
 	if err != nil {
 		return 0, err
 	}
+	per := chunkSizeWithFixedParams(db.dialect, 0, len(meta.pks))
+	var total int64
+	for start := 0; start < len(keys); start += per {
+		end := start + per
+		if end > len(keys) {
+			end = len(keys)
+		}
+		n, err := forceDeleteByKeysChunk[T](ctx, db, meta, keys[start:end])
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	if err := sess.finish(); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+func forceDeleteByKeysChunk[T any](ctx context.Context, db *DB, meta *modelMeta, keys [][]any) (int64, error) {
 	d := db.dialect
 	w, args := pkTupleWhere(meta, d, keys, 1)
 	sqlStr := fmt.Sprintf("DELETE FROM %s WHERE %s", quoteTable(meta.finalTable(db.prefix), d), w)
@@ -1865,14 +1968,7 @@ func ForceDeleteByKeys[T any](ctx context.Context, db *DB, keys ...[]any) (int64
 	if err != nil {
 		return 0, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if err := sess.finish(); err != nil {
-		return 0, err
-	}
-	return n, nil
+	return res.RowsAffected()
 }
 
 // UpdateByIds 按主键逐条更新一批实体，是 UpdateById 的多行形态。
@@ -1960,42 +2056,64 @@ func UpdateByIdsSets[T any](ctx context.Context, db *DB, ids []any, sets map[str
 			return 0, fmt.Errorf("orm: UpdateByIdsSets 的 sets 不应包含乐观锁版本列 %q：批量行版本各异，无法做单版本冲突检测", vi.colName)
 		}
 	}
-	phIdx := 0
-	nextPh := func() string { phIdx++; return d.Placeholder(phIdx) }
-	// sets 是 map，直接遍历会得到随机顺序的 SET 列 —— 与 updateSetsImpl 同理，
-	// 按列名排序保证同一份输入生成的 SQL 文本恒定（语句缓存与日志比对依赖它）。
+	// 先完成全部 SET 绑定与校验，再切片执行：避免第 1 片已写入、第 2 片才暴露参数错误。
+	setClause, setArgs, err := buildUpdateSetClause(meta, d, sets)
+	if err != nil {
+		return 0, err
+	}
+	per := chunkSizeWithFixedParams(d, len(setArgs), 1)
+	var total int64
+	for start := 0; start < len(ids); start += per {
+		end := start + per
+		if end > len(ids) {
+			end = len(ids)
+		}
+		inPh, idArgs := idsIN(d, len(setArgs)+1, ids[start:end])
+		args := make([]any, 0, len(setArgs)+len(idArgs))
+		args = append(args, setArgs...)
+		args = append(args, idArgs...)
+		sqlStr := fmt.Sprintf("UPDATE %s SET %s WHERE %s IN (%s)",
+			quoteTable(meta.finalTable(db.prefix), d), setClause,
+			d.QuoteIdent(meta.pk.colName), inPh)
+		if s := logicSuffix(resolveLogic(meta, db), d, false); s != "" {
+			sqlStr += " AND " + s
+		}
+		res, err := db.execContext(ctx, sqlStr, args...)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// buildUpdateSetClause 把 sets 渲染为按列名排序的 "SET" 片段与对应实参（占位符从 1 起）。
+// 排序保证同一份输入生成的 SQL 文本恒定（语句缓存与日志比对依赖它）。
+func buildUpdateSetClause(meta *modelMeta, d Dialect, sets map[string]any) (string, []any, error) {
 	cols := make([]string, 0, len(sets))
 	for col := range sets {
 		cols = append(cols, col)
 	}
 	sort.Strings(cols)
 	setParts := make([]string, 0, len(cols))
-	args := make([]any, 0, len(cols)+len(ids))
-	for _, col := range cols {
+	args := make([]any, 0, len(cols))
+	for i, col := range cols {
 		bv, err := bindVal(meta, col, sets[col])
 		if err != nil {
-			return 0, fmt.Errorf("orm: 列 %q 绑定失败：%w", col, err)
+			return "", nil, fmt.Errorf("orm: 列 %q 绑定失败：%w", col, err)
 		}
 		args = append(args, bv)
-		ph := nextPh()
+		ph := d.Placeholder(i + 1)
 		if fi := fieldInfoForCol(meta, col); fi != nil && fi.vector {
 			ph = d.VectorBind(ph)
 		}
 		setParts = append(setParts, fmt.Sprintf("%s = %s", d.QuoteIdent(col), ph))
 	}
-	inPh, idArgs := idsIN(d, phIdx+1, ids)
-	args = append(args, idArgs...)
-	sqlStr := fmt.Sprintf("UPDATE %s SET %s WHERE %s IN (%s)",
-		quoteTable(meta.finalTable(db.prefix), d), strings.Join(setParts, ", "),
-		d.QuoteIdent(meta.pk.colName), inPh)
-	if s := logicSuffix(resolveLogic(meta, db), d, false); s != "" {
-		sqlStr += " AND " + s
-	}
-	res, err := db.execContext(ctx, sqlStr, args...)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	return strings.Join(setParts, ", "), args, nil
 }
 
 // UpdateByKeysSets 按主键元组列表更新 sets 指定的字段（UpdateByKeySets 的批量形态）。
@@ -2024,40 +2142,37 @@ func UpdateByKeysSets[T any](ctx context.Context, db *DB, keys [][]any, sets map
 			return 0, fmt.Errorf("orm: UpdateByKeysSets 的 sets 不应包含乐观锁版本列 %q：批量行版本各异，无法做单版本冲突检测", vi.colName)
 		}
 	}
-	phIdx := 0
-	nextPh := func() string { phIdx++; return d.Placeholder(phIdx) }
-	// 与 UpdateByIdsSets 同理：按列名排序保证同一份 sets 生成恒定的 SQL 文本。
-	cols := make([]string, 0, len(sets))
-	for col := range sets {
-		cols = append(cols, col)
-	}
-	sort.Strings(cols)
-	setParts := make([]string, 0, len(cols))
-	args := make([]any, 0, len(cols)+len(keys)*len(meta.pks))
-	for _, col := range cols {
-		bv, err := bindVal(meta, col, sets[col])
-		if err != nil {
-			return 0, fmt.Errorf("orm: 列 %q 绑定失败：%w", col, err)
-		}
-		args = append(args, bv)
-		ph := nextPh()
-		if fi := fieldInfoForCol(meta, col); fi != nil && fi.vector {
-			ph = d.VectorBind(ph)
-		}
-		setParts = append(setParts, fmt.Sprintf("%s = %s", d.QuoteIdent(col), ph))
-	}
-	w, keyArgs := pkTupleWhere(meta, d, keys, phIdx+1)
-	args = append(args, keyArgs...)
-	sqlStr := fmt.Sprintf("UPDATE %s SET %s WHERE %s",
-		quoteTable(meta.finalTable(db.prefix), d), strings.Join(setParts, ", "), w)
-	if s := logicSuffix(resolveLogic(meta, db), d, false); s != "" {
-		sqlStr += " AND " + s
-	}
-	res, err := db.execContext(ctx, sqlStr, args...)
+	setClause, setArgs, err := buildUpdateSetClause(meta, d, sets)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	per := chunkSizeWithFixedParams(d, len(setArgs), len(meta.pks))
+	var total int64
+	for start := 0; start < len(keys); start += per {
+		end := start + per
+		if end > len(keys) {
+			end = len(keys)
+		}
+		w, keyArgs := pkTupleWhere(meta, d, keys[start:end], len(setArgs)+1)
+		args := make([]any, 0, len(setArgs)+len(keyArgs))
+		args = append(args, setArgs...)
+		args = append(args, keyArgs...)
+		sqlStr := fmt.Sprintf("UPDATE %s SET %s WHERE %s",
+			quoteTable(meta.finalTable(db.prefix), d), setClause, w)
+		if s := logicSuffix(resolveLogic(meta, db), d, false); s != "" {
+			sqlStr += " AND " + s
+		}
+		res, err := db.execContext(ctx, sqlStr, args...)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // Save 按主键判断插入或更新的「直觉版」保存入口：

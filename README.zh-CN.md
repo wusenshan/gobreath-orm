@@ -363,7 +363,9 @@ if err := orm.BatchInsert(ctx, db, users); err != nil {
 ```
 
 > **大批次会自动分片**：`BatchInsert` / `BatchUpsert` 按「方言参数上限 ÷ 每行列数」把实体切成多批，
-> 每批一条 `INSERT`（SQLite 32766 个变量、PG / MySQL 65535 个参数 —— 不分片的话几万行就是一条
+> 每批一条 `INSERT`；批量主键 API（`SelectByIds` / `DeleteByIds` / `ForceDeleteByIds` /
+> `UpdateByIdsSets`，以及 `*ByKeys` 系列）同样按方言参数上限自动切分 `IN` / 主键元组列表
+> （SQLite 32766 个变量、PG / MySQL 65535 个参数 —— 不分片的话几万行就是一条
 > `too many SQL variables` / `Error 1390` 硬报错）。分片只保证**单条语句**的原子性，**跨批不保证**：
 > 需要「要么全成功要么全不写入」请自己开事务（在 `db.Transaction` 里调用，多批就都在同一事务内）。
 
@@ -403,7 +405,8 @@ err = db.Transaction(ctx, func(tx *orm.DB) error {
 
 > ⚠️ **空 ID 列表返回 `ErrInvalidArgument`**：`IN ()` 不是合法 SQL，把空列表折叠成恒真条件
 > 等价于全表查询 / 删除 —— 这类调用几乎总是漏传参数的笔误，框架显式失败而不是静默查全表。
-> ID 数量受各方言占位符上限约束（PG / MySQL 65535、SQLite 32766），框架不做自动分片。
+> ID 数量超过各方言占位符上限（PG / MySQL 65535、SQLite 32766）时自动分片为多条语句执行，
+> 与 `BatchInsert` 同口径；需要整体原子请自己包 `db.Transaction`。
 > 批量更新不支持乐观锁版本列（多行版本各不相同，无法用单个 `WHERE version = ?` 表达），
 > sets 含版本列时直接报错。
 >
@@ -672,7 +675,7 @@ db 级方言与表前缀）；要看「这条查询在某个 db 上真正会执�
 ```go
 err := db.Transaction(ctx, func(tx *orm.DB) error {
     if err := orm.Insert(ctx, tx, &User{Name: "Dave", Age: 30, Status: 1}); err != nil {
-        return err // 返回 error 自动回滚
+        return err // 返回 error 自动回滚；panic 也会回滚后原样重抛
     }
     if err := orm.UpdateById(ctx, tx, &modifiedUser); err != nil {
         return err
@@ -680,6 +683,23 @@ err := db.Transaction(ctx, func(tx *orm.DB) error {
     return nil // 全部成功才提交
 })
 ```
+
+`TransactionWithOptions` 额外支持指定隔离级别 / 只读模式（`Repo[T]` 同样提供两个方法）；在已有事务内再次调用 `Transaction` 会自动降级为 **SAVEPOINT 嵌套事务** —— 内层返回 error 或 panic 只回滚到本保存点，外层事务继续可用，成功则由最外层统一提交：
+
+```go
+err := db.TransactionWithOptions(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable},
+    func(tx *orm.DB) error {
+        if err := orm.Insert(ctx, tx, &User{Name: "outer"}); err != nil {
+            return err
+        }
+        return tx.Transaction(ctx, func(inner *orm.DB) error {
+            return orm.Insert(ctx, inner, &User{Name: "inner"}) // 出错仅回滚 inner
+        })
+    },
+)
+```
+
+> 嵌套调用若传入非空 `opts` 会直接报错：SAVEPOINT 无法更改已开启事务的隔离级别/只读属性。
 
 ---
 
@@ -1431,7 +1451,7 @@ total, _ := orm.Count(ctx, db, q) // 最多 5，不会是表里的总行数
 `Join / LeftJoin / RightJoin` 各对应 SQL 的 `INNER/LEFT/RIGHT JOIN`；带 `As` 的变体（如 `LeftJoinAs(table, alias, on)`）可给被联接表起别名。主表用 `Alias()` 起别名后，即可在 ON 与 `Select` 里用 `u.name` 形式引用。
 
 ```go
-// 左联部门表，取用户名与部门名（ON 为原文拼接，跨表列无法用 Col[T] 表示）
+// 左联部门表，取用户名与部门名（ON 为原文拼接，见下方说明）
 list, err := orm.SelectList(ctx, db, orm.NewQuery[User]().
     Alias("u").
     LeftJoin("departments", `"u"."dept_id" = "departments"."id"`).
@@ -1441,6 +1461,24 @@ list, err := orm.SelectList(ctx, db, orm.NewQuery[User]().
 ```
 
 > ⚠️ **ON 条件为原文拼接**，框架只校验表名（白名单 + 引号），不解析 ON 内的列引用。请按当前方言使用正确的引号（PG `"col"`、MySQL `` `col` ``），勿拼接任何用户输入，否则有注入风险。结果集出现同名列时务必用别名消歧（如 `SELECT u.id, d.id AS dept_id`）。
+
+#### 跨表类型安全列：`ColAs` / `TColAs`
+
+`WHERE` / `ORDER BY` / `GROUP BY` / `HAVING` / `SelectCol` / `PluckCol` 不必手敲被联接表的列名字符串 —— `ColAs` 从另一个结构体的 `db` tag 反查列名，再拼上别名：
+
+```go
+uid := orm.ColAs[Order]("o", func(o *Order) *int64 { return &o.UserID })
+amt := orm.TColAs[Order]("o", func(o *Order) *int64 { return &o.Amount })
+q := orm.NewQuery[User]().Alias("u").
+    LeftJoinAs("orders", "o", `"o"."user_id" = "u"."id"`).
+    Eq(uid, 7).OrderBy(amt.ColExpr, false)
+// → SELECT * FROM "users" "u" LEFT JOIN "orders" "o" ON "o"."user_id" = "u"."id"
+//   WHERE "o"."user_id" = $1 ORDER BY "o"."amount" DESC
+
+amounts, err := orm.PluckCol[User, int64](ctx, db, q, amt.ColExpr)
+```
+
+列名仍来自结构体 tag（字段改名/删除编译期即报错），只有别名由调用方给出并经过标识符白名单校验。带别名的列通过独立 `alias.column` 校验放行聚合 / Pluck 白名单，裸字符串列名依旧被拒绝。
 
 ### Upsert（插入或更新）
 

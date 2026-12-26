@@ -215,8 +215,25 @@ Operators: `Eq / Ne / Gt / Ge / Lt / Le / Like / NotLike / In / NotIn / Between 
 Count / Exists / UpdateById / Save / Update / DeleteById / DeleteByIds / Delete`, plus
 `Sum / Avg / Max / Min` (and typed `*Of` variants) and `Pluck`.
 
-`BatchInsert` chunks automatically based on the dialect's bind-parameter limit — you don't guess
-row counts.
+`BatchInsert` and all batch primary-key APIs (`SelectByIds`, `DeleteByIds`, `ForceDeleteByIds`,
+`UpdateByIdsSets`, `SelectByKeys`, `DeleteByKeys`, `ForceDeleteByKeys`, `UpdateByKeysSets`) chunk
+automatically based on the dialect's bind-parameter limit — you don't guess row counts.
+</details>
+
+<details>
+<summary><b>Cross-table typed columns in JOINs (<code>ColAs</code>)</b></summary>
+
+```go
+uid := orm.ColAs[Order]("o", func(o *Order) *int64 { return &o.UserID })
+amt := orm.TColAs[Order]("o", func(o *Order) *int64 { return &o.Amount })
+q := orm.NewQuery[User]().Alias("u").
+    LeftJoinAs("orders", "o", `"o"."user_id" = "u"."id"`).
+    Eq(uid, 7).OrderBy(amt.ColExpr, false)
+// → WHERE "o"."user_id" = $1 ORDER BY "o"."amount" DESC
+```
+Column names still come from the struct's `db` tag; only the alias is supplied by the caller.
+Works in `WHERE`, `ORDER BY`, `GROUP BY`, `HAVING`, `SelectCol` and `PluckCol`. (`ON` remains raw
+SQL — see the Joins section.)
 </details>
 
 <details>
@@ -244,6 +261,12 @@ Both are assertable in unit tests and reviewable by a DBA.
 
 ```go
 err := db.Transaction(ctx, func(tx *orm.DB) error { /* ... */ return nil })
+
+// Isolation / read-only, and nested transactions via SAVEPOINT:
+err = db.TransactionWithOptions(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable},
+    func(tx *orm.DB) error {
+        return tx.Transaction(ctx, func(inner *orm.DB) error { /* error rolls back to savepoint only */ return nil })
+    })
 
 db = db.WithHooks(auditHook{})          // On(HookEvent) around every exec/query
 db = db.WithRemoveListener(auditPrint)  // row-level snapshot of hard deletes

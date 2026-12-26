@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -796,16 +798,36 @@ func (db *DB) Close() error {
 	return errors.Join(errs...)
 }
 
+// savepointSeq 为嵌套事务的 SAVEPOINT 生成进程内唯一名字，避免多层嵌套或
+// 并发使用同一个 *sql.Tx 时保存点名字相撞。
+var savepointSeq atomic.Uint64
+
 // Transaction 在事务中执行 fn；fn 内使用传入的 tx *DB（已绑定 *sql.Tx，且继承日志配置与前缀）。
-// fn 返回 error 时自动回滚，否则提交。
+// fn 返回 error 时自动回滚，否则提交；fn panic 时回滚后原样重抛。
+// 在已有事务内调用时自动降级为 SAVEPOINT 嵌套事务（见 TransactionWithOptions）。
 func (db *DB) Transaction(ctx context.Context, fn func(tx *DB) error) error {
+	return db.TransactionWithOptions(ctx, nil, fn)
+}
+
+// TransactionWithOptions 与 Transaction 相同，但可指定隔离级别与只读模式（传给 BeginTx）。
+// 在已有事务内调用时改用 SAVEPOINT 实现嵌套事务：
+//   - opts 非 nil 时返回错误 —— SAVEPOINT 无法更改已开启事务的隔离级别/只读属性；
+//   - fn 返回 error 或 panic 时只回滚到本保存点，外层事务继续可用；
+//   - 成功时 RELEASE 保存点，由最外层事务统一提交。
+func (db *DB) TransactionWithOptions(ctx context.Context, opts *sql.TxOptions, fn func(tx *DB) error) error {
+	if tx, ok := db.exec.(*sql.Tx); ok {
+		if opts != nil {
+			return fmt.Errorf("orm: 嵌套事务不支持指定 TxOptions（SAVEPOINT 无法更改已开启事务的隔离级别）")
+		}
+		return db.savepoint(ctx, tx, fn)
+	}
 	beginner, ok := db.exec.(interface {
 		BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
 	})
 	if !ok {
 		return fmt.Errorf("orm: 底层执行器 %T 不支持事务", db.exec)
 	}
-	tx, err := beginner.BeginTx(ctx, nil)
+	tx, err := beginner.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -824,6 +846,31 @@ func (db *DB) Transaction(ctx context.Context, fn func(tx *DB) error) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// savepoint 在当前 *sql.Tx 上开启嵌套事务。SAVEPOINT 名只含字母数字下划线，
+// PG / MySQL / SQLite 三方言无需引号即可识别。
+func (db *DB) savepoint(ctx context.Context, tx *sql.Tx, fn func(tx *DB) error) error {
+	name := "orm_sp_" + strconv.FormatUint(savepointSeq.Add(1), 10)
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT "+name); err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		if done {
+			return
+		}
+		// fn 收到的 ctx 可能已取消，而回滚必须在连接上执行，否则失败的保存点
+		// 会污染外层事务的后续语句，故这里用 context.Background()。
+		_, _ = tx.ExecContext(context.Background(), "ROLLBACK TO SAVEPOINT "+name)
+		_, _ = tx.ExecContext(context.Background(), "RELEASE SAVEPOINT "+name)
+	}()
+	if err := fn(db.WithExecutor(tx)); err != nil {
+		return err
+	}
+	done = true
+	_, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT "+name)
+	return err
 }
 
 // ---- SQL 日志 ----

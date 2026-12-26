@@ -75,7 +75,7 @@ func (postgresDialect) Placeholder(idx int) string { return "$" + itoa(idx) }
 func (d postgresDialect) JsonPath(col, path string) string {
 	segs := strings.Split(path, ".")
 	var b strings.Builder
-	b.WriteString(d.QuoteIdent(col))
+	b.WriteString(quoteIdentPath(d, col))
 	for i, s := range segs {
 		if i == len(segs)-1 {
 			b.WriteString("->>'")
@@ -88,19 +88,19 @@ func (d postgresDialect) JsonPath(col, path string) string {
 	return b.String()
 }
 func (d postgresDialect) JsonContains(col, ph string) string {
-	return d.QuoteIdent(col) + " @> " + ph + "::jsonb"
+	return quoteIdentPath(d, col) + " @> " + ph + "::jsonb"
 }
 func (postgresDialect) ForUpdateClause() string { return " FOR UPDATE" }
 func (d postgresDialect) VectorDistance(col, ph string, m VectorMetric) string {
 	switch m {
 	case Cosine:
-		return d.QuoteIdent(col) + " <=> " + ph
+		return quoteIdentPath(d, col) + " <=> " + ph
 	case InnerProduct:
-		return d.QuoteIdent(col) + " <#> " + ph
+		return quoteIdentPath(d, col) + " <#> " + ph
 	case L1:
-		return d.QuoteIdent(col) + " <+> " + ph
+		return quoteIdentPath(d, col) + " <+> " + ph
 	default: // L2
-		return d.QuoteIdent(col) + " <-> " + ph
+		return quoteIdentPath(d, col) + " <-> " + ph
 	}
 }
 func (postgresDialect) VectorBind(ph string) string { return ph }
@@ -127,10 +127,10 @@ func (d mysqlDialect) QuoteIdent(name string) string {
 func (mysqlDialect) Placeholder(idx int) string { return "?" }
 func (d mysqlDialect) JsonPath(col, path string) string {
 	p := "$." + strings.Join(strings.Split(path, "."), ".")
-	return fmt.Sprintf("JSON_EXTRACT(%s, '%s')", d.QuoteIdent(col), strings.ReplaceAll(p, "'", "''"))
+	return fmt.Sprintf("JSON_EXTRACT(%s, '%s')", quoteIdentPath(d, col), strings.ReplaceAll(p, "'", "''"))
 }
 func (d mysqlDialect) JsonContains(col, ph string) string {
-	return fmt.Sprintf("JSON_CONTAINS(%s, %s)", d.QuoteIdent(col), ph)
+	return fmt.Sprintf("JSON_CONTAINS(%s, %s)", quoteIdentPath(d, col), ph)
 }
 func (mysqlDialect) ForUpdateClause() string { return " FOR UPDATE" }
 func (d mysqlDialect) VectorDistance(col, ph string, m VectorMetric) string {
@@ -145,7 +145,7 @@ func (d mysqlDialect) VectorDistance(col, ph string, m VectorMetric) string {
 	default: // L2
 		metric = "EUCLIDEAN"
 	}
-	return fmt.Sprintf("VECTOR_DISTANCE(%s, STRING_TO_VECTOR(%s), '%s')", d.QuoteIdent(col), ph, metric)
+	return fmt.Sprintf("VECTOR_DISTANCE(%s, STRING_TO_VECTOR(%s), '%s')", quoteIdentPath(d, col), ph, metric)
 }
 func (mysqlDialect) VectorBind(ph string) string { return "STRING_TO_VECTOR(" + ph + ")" }
 func (mysqlDialect) SupportsLastInsertID() bool  { return true }
@@ -183,7 +183,7 @@ func (d sqliteDialect) QuoteIdent(name string) string {
 func (d sqliteDialect) Placeholder(idx int) string { return "?" }
 func (d sqliteDialect) JsonPath(col, path string) string {
 	p := "$." + strings.Join(strings.Split(path, "."), ".")
-	return fmt.Sprintf("json_extract(%s, '%s')", d.QuoteIdent(col), strings.ReplaceAll(p, "'", "''"))
+	return fmt.Sprintf("json_extract(%s, '%s')", quoteIdentPath(d, col), strings.ReplaceAll(p, "'", "''"))
 }
 func (d sqliteDialect) JsonContains(col, ph string) string {
 	// SQLite 没有 json_contains 函数（原实现生成的 json_contains(...) 会直接报
@@ -191,7 +191,7 @@ func (d sqliteDialect) JsonContains(col, ph string) string {
 	// 「候选对象的每个键值对，都能在列对象里找到同名、同值、同类型的项」= 子集/包含。
 	// 与 PG 的 `@>`、MySQL 的 JSON_CONTAINS(col, candidate) 对齐，空对象恒为子集（恒真）。
 	// 注意：只做**浅层**键值包含，不递归比较嵌套对象/数组；需要深层包含请用 PG 的 jsonb 路径。
-	q := d.QuoteIdent(col)
+	q := quoteIdentPath(d, col)
 	return fmt.Sprintf("NOT EXISTS (SELECT 1 FROM json_each(%s) AS p WHERE NOT EXISTS ("+
 		"SELECT 1 FROM json_each(%s) AS c WHERE c.key = p.key AND c.value = p.value AND c.type = p.type))",
 		ph, q)
@@ -200,13 +200,13 @@ func (sqliteDialect) ForUpdateClause() string { return "" }
 func (d sqliteDialect) VectorDistance(col, ph string, m VectorMetric) string {
 	switch m {
 	case Cosine:
-		return d.QuoteIdent(col) + " <=> " + ph
+		return quoteIdentPath(d, col) + " <=> " + ph
 	case InnerProduct:
-		return d.QuoteIdent(col) + " <#> " + ph
+		return quoteIdentPath(d, col) + " <#> " + ph
 	case L1:
-		return d.QuoteIdent(col) + " <+> " + ph
+		return quoteIdentPath(d, col) + " <+> " + ph
 	default: // L2
-		return d.QuoteIdent(col) + " <-> " + ph
+		return quoteIdentPath(d, col) + " <-> " + ph
 	}
 }
 func (sqliteDialect) VectorBind(ph string) string { return ph }

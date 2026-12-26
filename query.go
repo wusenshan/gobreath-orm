@@ -1111,7 +1111,7 @@ func (q *Query[T]) Build() (string, []any) {
 	if len(q.groupBy) > 0 {
 		quoted := make([]string, len(q.groupBy))
 		for i, c := range q.groupBy {
-			quoted[i] = d.QuoteIdent(c)
+			quoted[i] = quoteIdentPath(d, c)
 		}
 		sql += " GROUP BY " + strings.Join(quoted, ", ")
 	}
@@ -1121,7 +1121,7 @@ func (q *Query[T]) Build() (string, []any) {
 			n := add(w.vals[0])
 			// 聚合 HAVING 的左侧是表达式而非列名，必须在这里（Build 期）才渲染：
 			// 构造器被调用时 WithDialect 可能尚未写入方言，那时渲染会用到错误的引号。
-			left := d.QuoteIdent(w.col)
+			left := quoteIdentPath(d, w.col)
 			if w.aggFn != "" {
 				left = selItem{fn: w.aggFn, col: w.col}.sql(d)
 			}
@@ -1142,7 +1142,7 @@ func (q *Query[T]) Build() (string, []any) {
 				}
 				ords = append(ords, fmt.Sprintf("%s %s", d.VectorDistance(q.vecCol, d.Placeholder(vecPH()), q.vectorMetric), ascDesc(o.asc)))
 			} else {
-				ords = append(ords, fmt.Sprintf("%s %s", d.QuoteIdent(o.col), ascDesc(o.asc)))
+				ords = append(ords, fmt.Sprintf("%s %s", quoteIdentPath(d, o.col), ascDesc(o.asc)))
 			}
 		}
 		if len(ords) > 0 {
@@ -1310,7 +1310,7 @@ func whereSQL(groups [][]where, d Dialect, add func(any) int) string {
 				continue
 			}
 			if w.raw {
-				parts = append(parts, fmt.Sprintf("%s %s", d.QuoteIdent(w.col), w.op))
+				parts = append(parts, fmt.Sprintf("%s %s", quoteIdentPath(d, w.col), w.op))
 				continue
 			}
 			if w.jsonContains {
@@ -1318,7 +1318,7 @@ func whereSQL(groups [][]where, d Dialect, add func(any) int) string {
 				parts = append(parts, d.JsonContains(w.col, ph))
 				continue
 			}
-			colExpr := d.QuoteIdent(w.col)
+			colExpr := quoteIdentPath(d, w.col)
 			if w.jsonPath != "" {
 				colExpr = d.JsonPath(w.col, w.jsonPath)
 			}

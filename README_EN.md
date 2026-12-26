@@ -259,7 +259,7 @@ if err := orm.BatchInsert(ctx, db, users); err != nil {
 }
 ```
 
-> **Large batches are chunked automatically**: `BatchInsert` / `BatchUpsert` split entities into batches of "dialect parameter limit ÷ columns per row", one `INSERT` per batch (SQLite allows 32766 variables, PG / MySQL 65535 parameters — without chunking, tens of thousands of rows hit `too many SQL variables` / `Error 1390`). Chunking only guarantees **per-statement** atomicity, **not across batches**: for "all or nothing", wrap the call in `db.Transaction` and every batch joins the same transaction.
+> **Large batches are chunked automatically**: `BatchInsert` / `BatchUpsert` split entities into batches of "dialect parameter limit ÷ columns per row", one `INSERT` per batch (SQLite allows 32766 variables, PG / MySQL 65535 parameters — without chunking, tens of thousands of rows hit `too many SQL variables` / `Error 1390`). The batch primary-key APIs (`SelectByIds` / `DeleteByIds` / `ForceDeleteByIds` / `UpdateByIdsSets` and their `*ByKeys` counterparts) chunk their `IN` / key-tuple lists the same way. Chunking only guarantees **per-statement** atomicity, **not across batches**: for "all or nothing", wrap the call in `db.Transaction` and every batch joins the same transaction.
 
 ### SelectById
 
@@ -296,7 +296,7 @@ err = db.Transaction(ctx, func(tx *orm.DB) error {
 ```
 
 > ⚠️ **An empty ID list returns `ErrInvalidArgument`**: `IN ()` is not valid SQL, and folding an empty list into an always-true condition would mean a full-table read or delete — such calls are almost always a missing parameter, so the framework fails loudly instead of silently scanning the table.
-> The number of IDs is bounded by each dialect's placeholder limit (PG / MySQL 65535, SQLite 32766); the framework does not chunk automatically. Batch updates do not support optimistic-lock version columns (versions differ per row and cannot be expressed as a single `WHERE version = ?`); a `sets` map containing the version column is rejected.
+> ID lists exceeding the dialect's placeholder limit are split into multiple statements automatically (PG / MySQL 65535 parameters, SQLite 32766 variables), the same way `BatchInsert` chunks; for all-or-nothing semantics wrap the call in `db.Transaction`. Batch updates do not support optimistic-lock version columns (versions differ per row and cannot be expressed as a single `WHERE version = ?`); a `sets` map containing the version column is rejected.
 >
 > `UpdateByIds` (taking `[]T`) differs from the three APIs above in ways that matter: it **issues one SQL per row** (each row has different `SET` values; merging would require `CASE WHEN`), so do not compare its throughput with `BatchInsert`; it **does not open an implicit transaction**, so a mid-way failure leaves earlier rows updated; a **zero primary key is a hard error** (batch update never inserts, and a zero key usually means the entity was assembled incorrectly); an empty slice is a no-op returning nil. In exchange it fully supports optimistic locking — per-row comparison, per-row version increment, aborting with `ErrOptimisticLock` on the first conflict.
 >
@@ -1267,7 +1267,7 @@ total, _ := orm.Count(ctx, db, q) // at most 5 — never the table's total row c
 
 ```go
 // Left join the departments table and select the user name and department name
-// (ON is passed through verbatim — cross-table columns cannot be expressed with Col[T]).
+// (ON is passed through verbatim — see the caution below).
 list, err := orm.SelectList(ctx, db, orm.NewQuery[User]().
     Alias("u").
     LeftJoin("departments", `"u"."dept_id" = "departments"."id"`).
@@ -1277,6 +1277,24 @@ list, err := orm.SelectList(ctx, db, orm.NewQuery[User]().
 ```
 
 > ⚠️ **The `ON` condition is raw text**: the framework only validates table names (whitelist + quoting) and does not parse column references inside `ON`. Use the quoting style of the current dialect (PG `"col"`, MySQL `` `col` ``) and never concatenate user input, or you introduce injection risk. When the result set contains same-named columns, always disambiguate with aliases (e.g. `SELECT u.id, d.id AS dept_id`).
+
+#### Typed cross-table columns: `ColAs` / `TColAs`
+
+For `WHERE`, `ORDER BY`, `GROUP BY`, `HAVING`, `SelectCol` and `PluckCol`, you don't have to write joined column names as strings. `ColAs` resolves the column from the other struct's `db` tag and prefixes it with the alias:
+
+```go
+uid := orm.ColAs[Order]("o", func(o *Order) *int64 { return &o.UserID })
+amt := orm.TColAs[Order]("o", func(o *Order) *int64 { return &o.Amount })
+q := orm.NewQuery[User]().Alias("u").
+    LeftJoinAs("orders", "o", `"o"."user_id" = "u"."id"`).
+    Eq(uid, 7).OrderBy(amt.ColExpr, false)
+// → SELECT * FROM "users" "u" LEFT JOIN "orders" "o" ON "o"."user_id" = "u"."id"
+//   WHERE "o"."user_id" = $1 ORDER BY "o"."amount" DESC
+
+amounts, err := orm.PluckCol[User, int64](ctx, db, q, amt.ColExpr)
+```
+
+The column name is still derived from the struct tag (renaming/removing the field breaks compilation); only the alias is supplied by the caller and validated against an identifier whitelist. Qualified columns pass the aggregate/pluck whitelist through a dedicated `alias.column` check — raw string column names remain rejected.
 
 ### Upsert
 
@@ -1352,6 +1370,31 @@ Four caveats:
 - **A conditional batch `Update` does not add `WHERE version`** (it updates multiple rows), but `SET version = version + 1` still applies — each row increments from its own current value rather than being set to the entity's value.
 - **`UpdateByIdSets` (map form) only takes optimistic-lock semantics when `sets` includes the version column**; otherwise it leaves the version column alone.
 - **`SET` columns in `UpdateSets` / `UpdatePartial` / `UpdateByIdSets` are generated in column-name order** — the input is a `map`, and random iteration order would make identical code emit different column orders each time, forcing prepared-statement drivers to re-prepare and making slow-query logs impossible to compare byte for byte.
+
+---
+
+## Transactions
+
+`db.Transaction(ctx, func(tx *DB) error)` opens a transaction, rolls back on error (or panic, re-panicking after rollback) and commits on success. All derived `With*` copies inside `tx` keep the same `*sql.Tx`.
+
+`TransactionWithOptions` additionally accepts `*sql.TxOptions` for isolation level / read-only mode (`Repo[T]` exposes both methods too):
+
+```go
+err := db.TransactionWithOptions(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable},
+    func(tx *orm.DB) error {
+        if err := orm.Insert(ctx, tx, &User{Name: "outer"}); err != nil {
+            return err
+        }
+        // Nested call: automatically uses a SAVEPOINT (PG / MySQL / SQLite).
+        // Returning an error rolls back only this inner block; the outer tx stays usable.
+        return tx.Transaction(ctx, func(inner *orm.DB) error {
+            return orm.Insert(ctx, inner, &User{Name: "inner"})
+        })
+    },
+)
+```
+
+Nested `TransactionWithOptions` with non-nil `opts` returns an error — a SAVEPOINT cannot change the isolation level of an already started transaction.
 
 ---
 
