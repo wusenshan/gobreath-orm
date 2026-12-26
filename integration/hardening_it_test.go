@@ -58,11 +58,11 @@ func TestNestedTransactionOnRealDB(t *testing.T) {
 	forEachBackend(t, func(t *testing.T, db *orm.DB, b backend) {
 		ctx := context.Background()
 		if err := db.Transaction(ctx, func(tx *orm.DB) error {
-			if err := orm.Insert(ctx, tx, &User{Name: "outer", Age: 40, City: "sz"}); err != nil {
+			if err := orm.Insert(ctx, tx, &User{Name: "outer", Age: 40, City: "sz", CreatedAt: baseTime}); err != nil {
 				return err
 			}
 			innerErr := tx.Transaction(ctx, func(inner *orm.DB) error {
-				if err := orm.Insert(ctx, inner, &User{Name: "inner", Age: 41, City: "sz"}); err != nil {
+				if err := orm.Insert(ctx, inner, &User{Name: "inner", Age: 41, City: "sz", CreatedAt: baseTime}); err != nil {
 					return err
 				}
 				return errors.New("rollback inner")

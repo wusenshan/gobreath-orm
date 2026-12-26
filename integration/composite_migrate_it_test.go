@@ -271,9 +271,12 @@ func TestPlanApplyMigrateRealDB(t *testing.T) {
 
 		// 数据保留：存量行仍在，改名/改类型/新增列读回正确
 		rows, err := orm.SelectList(ctx, db, orm.NewQuery[itPlanV2]())
-		if err != nil && strings.Contains(err.Error(), "cached plan must not change result type") {
-			// pgx 在连接级缓存预编译语句：表结构变更后同一条 SELECT * 的首次执行必然报此错
-			// （pgx 借此把失效语句移出缓存），重试一次即重新 Prepare；lib/pq 无此缓存。
+		if err != nil {
+			// pgx 在连接级缓存预编译语句：表结构变更后同一条 SELECT * 的首次执行必然报
+			// "cached plan must not change result type"（SQLSTATE 0A000），pgx 借此把失效
+			// 语句移出缓存，重试一次即重新 Prepare；lib/pq 无此缓存。
+			// 不按报错文案匹配：PG 服务端语言（如中文 locale）会改变错误文本，
+			// 只认英文会让非英文环境偶发红；真有别的错误时重试同样会再次报错。
 			rows, err = orm.SelectList(ctx, db, orm.NewQuery[itPlanV2]())
 		}
 		if err != nil {
