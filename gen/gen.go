@@ -64,51 +64,35 @@ func Generate(dir string, types []string, outFile string) error {
 		}
 	}
 
-	type fields struct {
-		name   string
-		fields []string
-	}
-	requested := make(map[string][]string, len(types))
-	for _, t := range types {
-		requested[t] = nil
-	}
-
+	// 先收齐目录内所有结构体定义：匿名嵌入要递归展开，而被嵌入类型的定义
+	// 可能出现在同包的另一个文件里。
+	defs := make(map[string]*ast.StructType)
 	for _, file := range pkg.Files {
 		for _, decl := range file.Decls {
-			ts, ok := decl.(*ast.GenDecl)
-			if !ok || ts.Tok != token.TYPE {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
 				continue
 			}
-			for _, spec := range ts.Specs {
+			for _, spec := range gd.Specs {
 				ts, ok := spec.(*ast.TypeSpec)
 				if !ok {
 					continue
 				}
-				structName := ts.Name.Name
-				if _, want := requested[structName]; !want {
-					continue
+				if st, ok := ts.Type.(*ast.StructType); ok {
+					defs[ts.Name.Name] = st
 				}
-				st, ok := ts.Type.(*ast.StructType)
-				if !ok {
-					continue
-				}
-				var list []string
-				for _, field := range st.Fields.List {
-					if len(field.Names) == 0 {
-						continue // 嵌入字段暂不支持
-					}
-					name := field.Names[0].Name
-					if !ast.IsExported(name) {
-						continue // 非导出字段无法被外部调用方使用，跳过
-					}
-					if isIgnoredField(field) {
-						continue // db:"-"
-					}
-					list = append(list, name)
-				}
-				requested[structName] = list
 			}
 		}
+	}
+
+	requested := make(map[string][]string, len(types))
+	for _, t := range types {
+		st, ok := defs[t]
+		if !ok {
+			requested[t] = nil // 交由下面统一报「未找到结构体」
+			continue
+		}
+		requested[t] = collectGenFields(st, defs, 0, map[string]bool{t: true})
 	}
 
 	var missing []string
@@ -168,6 +152,74 @@ func Generate(dir string, types []string, outFile string) error {
 		return fmt.Errorf("ormgen: 写入 %s: %w", outPath, err)
 	}
 	return nil
+}
+
+// maxEmbedDepth 与 model 包的 maxEmbedDepth 对齐（那里超过此层数会在构建模型元数据时 panic）。
+const maxEmbedDepth = 8
+
+// collectGenFields 按运行时 collectFields 的口径，收集结构体的可映射字段名。
+//
+// 匿名嵌入必须展开：orm 会把**值嵌入**的结构体扁平化成列
+// （`Base{CreatedAt}` → 模型的 created_at 列），生成器若只输出外层字段，
+// `UserCols` 里就缺 CreatedAt，用户只能退回手写 `orm.Col` 闭包 —— 两个特性各说各话。
+func collectGenFields(st *ast.StructType, defs map[string]*ast.StructType, depth int, seen map[string]bool) []string {
+	if depth > maxEmbedDepth {
+		return nil
+	}
+	var list []string
+	for _, field := range st.Fields.List {
+		if isIgnoredField(field) {
+			continue // db:"-"
+		}
+		if len(field.Names) == 0 {
+			// 匿名嵌入，与运行时 collectFields 的分支一一对应：
+			//   · 指针嵌入     → 运行时直接 panic（模型不可用），这里跳过；
+			//   · 跨包嵌入     → 本目录看不到定义，无法展开，只能跳过（需手写 Col）；
+			//   · 非导出嵌入   → 运行时 `f.PkgPath != ""` 整个跳过；
+			//   · 同包有定义   → 递归展开；
+			//   · 同包无定义   → 命名基本类型（type MyID int64），按普通列处理。
+			name, isPtr, isLocal := embeddedTypeName(field.Type)
+			if name == "" || isPtr || !isLocal || !ast.IsExported(name) {
+				continue
+			}
+			inner, ok := defs[name]
+			if !ok {
+				list = append(list, name)
+				continue
+			}
+			if seen[name] {
+				continue // 值类型嵌入本就无法成环，这里纯防御
+			}
+			seen[name] = true
+			list = append(list, collectGenFields(inner, defs, depth+1, seen)...)
+			delete(seen, name)
+			continue
+		}
+		name := field.Names[0].Name
+		if !ast.IsExported(name) {
+			continue // 非导出字段无法被外部调用方使用，跳过
+		}
+		list = append(list, name)
+	}
+	return list
+}
+
+// embeddedTypeName 解析匿名字段的类型名。
+// isLocal 表示定义一定在本目录源码里：只有 *ast.Ident 才是同包类型，
+// SelectorExpr（pkg.Type）拿不到定义。
+func embeddedTypeName(expr ast.Expr) (name string, isPtr, isLocal bool) {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return t.Name, false, true
+	case *ast.StarExpr:
+		if id, ok := t.X.(*ast.Ident); ok {
+			return id.Name, true, true
+		}
+		return "", true, false
+	case *ast.SelectorExpr:
+		return t.Sel.Name, false, false
+	}
+	return "", false, false
 }
 
 func isIgnoredField(field *ast.Field) bool {

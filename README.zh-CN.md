@@ -865,8 +865,10 @@ go run github.com/wusenshan/gobreath-orm/cmd/ormgen -ddl schema.sql -pkg model -
 也可以启动**本地 Web 生成器**：粘贴 Go 结构体或 DDL、左右分屏预览、一键复制 / 下载、还能复制等价 CLI 命令：
 
 ```bash
-go run github.com/wusenshan/gobreath-orm/cmd/ormgen -serve   # 默认 http://:8080
+go run github.com/wusenshan/gobreath-orm/cmd/ormgen -serve   # 默认 http://127.0.0.1:8080（只监听本机）
 ```
+
+> 默认只监听 `127.0.0.1`，局域网内其它设备无法访问。确需局域网访问时显式 `-addr 0.0.0.0:8080` —— 代价是同一网络内任何人都能调用生成 / 保存 API（保存虽只允许输出目录下的 `.go` 文件名，但仍会写盘），请只在可信网络使用。
 
 > 生成器仅做文本解析、零依赖、绝不执行上传内容；输出不保证可直接编译，命名 / 包冲突由开发自行处理。
 

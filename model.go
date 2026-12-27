@@ -615,8 +615,11 @@ func (p *scanPlan) matches(cols []string) bool {
 	return true
 }
 
-// hashCols 对列清单做 FNV-1a。
+// hashCols 对列清单做 FNV-1a，用作「列签名 → 映射计划」的缓存键。
 // 用哈希而非拼接后的字符串做键，是为了避开每次查询一次 key 字符串分配。
+//
+// 它只求分布均匀，**不承担正确性**：哈希碰撞由 scanPlanFor 里的逐列
+// p.matches(cols) 复核兜底，撞了也只是多比几次。别把它当唯一标识用。
 func hashCols(cols []string) uint64 {
 	const (
 		offset64 = 14695981039346656037
@@ -628,7 +631,8 @@ func hashCols(cols []string) uint64 {
 			h ^= uint64(c[i])
 			h *= prime64
 		}
-		h ^= 0 // 分隔符：避免 ["ab","c"] 与 ["a","bc"] 撞成同一哈希
+		// 列边界再乘一次：让 ["ab","c"] 与 ["a","bc"] 的字节流走向不同。
+		// （早先这里写的是 `h ^= 0`，注释声称是「分隔符」——异或 0 是空操作。）
 		h *= prime64
 	}
 	return h

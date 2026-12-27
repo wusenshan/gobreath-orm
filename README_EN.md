@@ -698,8 +698,10 @@ go run github.com/wusenshan/gobreath-orm/cmd/ormgen -ddl schema.sql -pkg model -
 You can also start a **local web generator**: paste Go structs or DDL, preview side by side, copy / download with one click, and copy the equivalent CLI command:
 
 ```bash
-go run github.com/wusenshan/gobreath-orm/cmd/ormgen -serve   # default http://:8080
+go run github.com/wusenshan/gobreath-orm/cmd/ormgen -serve   # default http://127.0.0.1:8080 (loopback only)
 ```
+
+> By default the server listens on `127.0.0.1` only, so other devices on the LAN cannot reach it. If you really need LAN access, pass `-addr 0.0.0.0:8080` explicitly — the trade-off is that anyone on the same network can call the generate / save APIs (save is restricted to `.go` file names inside the output directory, but it still writes to disk). Use only on trusted networks.
 
 > The generator only parses text, has zero dependencies, and never executes uploaded content. Output is not guaranteed to compile as-is; naming and package conflicts are up to you.
 
